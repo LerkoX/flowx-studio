@@ -212,6 +212,15 @@ describe('折叠态下切换历史执行的画布间距', () => {
     await settle(500)
     await flushResize()
 
+    // 画布默认横向（LR）布局，本用例验证的是纵向 rank 间距，先切回竖向
+    const dirBtn = container.querySelector('button[title="切换为竖向布局"]')
+    expect(dirBtn, '画布默认应为横向布局，并提供切换到竖向的按钮').toBeTruthy()
+    await act(async () => {
+      dirBtn.click()
+    })
+    await settle(500)
+    await flushResize()
+
     // 展开态：实测 400 高 + 48 rank 间距
     const expandedGap = rankGap()
     expect(expandedGap).toBeGreaterThan(400)

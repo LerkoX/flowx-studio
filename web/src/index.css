@@ -268,16 +268,16 @@
   -webkit-mask-composite: xor;
   mask-composite: exclude;
   box-shadow:
-    0 0 10px rgba(34, 211, 238, 0.8),
-    0 0 22px rgba(34, 211, 238, 0.45),
-    0 0 38px rgba(168, 85, 247, 0.32);
+    0 0 20px rgba(34, 211, 238, 1),
+    0 0 44px rgba(34, 211, 238, 0.8),
+    0 0 76px rgba(168, 85, 247, 0.6);
   opacity: 0.5;
   animation: nodeNeonPulse 1s ease-in-out infinite;
 }
 
 @keyframes nodeNeonPulse {
   0%, 100% {
-    opacity: 0.4;
+    opacity: 0.55;
   }
   50% {
     opacity: 1;
@@ -285,24 +285,22 @@
 }
 
 /* 执行中节点的外层光晕：与描边错频呼吸，形成「边缘发光闪烁」。
-   只动画 transform/opacity（合成层），不像逐帧改 box-shadow 那样触发重绘，
-   因此一层里几十个节点并发运行也不会拖慢画布 */
+   只动画 opacity（合成层），不做尺寸缩放——呼吸体现为光的强弱变化，
+   且不像逐帧改 box-shadow 那样触发重绘，几十个节点并发运行也不拖慢画布 */
 .node-neon-halo {
   box-shadow:
-    0 0 22px 4px rgba(34, 211, 238, 0.6),
-    0 0 54px 12px rgba(168, 85, 247, 0.4);
-  opacity: 0.45;
+    0 0 44px 8px rgba(34, 211, 238, 0.9),
+    0 0 108px 24px rgba(168, 85, 247, 0.7);
+  opacity: 0.6;
   animation: nodeNeonHalo 1.1s ease-in-out infinite;
 }
 
 @keyframes nodeNeonHalo {
   0%, 100% {
-    opacity: 0.38;
-    transform: scale(0.98);
+    opacity: 0.55;
   }
   50% {
     opacity: 1;
-    transform: scale(1.045);
   }
 }
 
@@ -313,6 +311,5 @@
   .edge-neon-halo {
     animation: none;
     opacity: 0.9;
-    transform: none;
   }
 }
