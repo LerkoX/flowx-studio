@@ -18,7 +18,7 @@ import GradientEdge from '@/components/GradientEdge'
 import { autoLayout } from './AutoLayout'
 import { useWorkflowStore } from '@/stores/workflowStore'
 import { useExecutionStore } from '@/stores/executionStore'
-import { syncCanvasStatusesFromExecutionNodes } from './executionSelection'
+import { syncCanvasStatusesFromExecutionNodes, selectExecutionAndSync } from './executionSelection'
 import { useIsMobile } from '@/hooks/useMediaQuery'
 import { parseWorkflowGraph, parseNodeRefs, parseNodeNames, parseNodeParams, parseParamSources } from '@/utils/mermaidParser'
 import { updateWorkflow, getWorkflow, getWorkflowExecutors, getExecutions, getExecution, getExecutionMedia } from '@/services/workflowService'
@@ -110,7 +110,7 @@ function WorkflowCanvasInner({
   const { t } = useTranslation()
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([])
-  const [direction, setDirection] = useState<'TB' | 'LR'>('TB')
+  const [direction, setDirection] = useState<'TB' | 'LR'>('LR')
   // preview：只能平移画布、切换布局方向；edit：额外可拖动节点、编辑参数
   const [mode, setMode] = useState<'preview' | 'edit'>('preview')
   // 解析 effect 不能依赖 mode（切换模式重跑 mermaid+dagre 会丢失手动拖动的位置），
@@ -571,6 +571,21 @@ function WorkflowCanvasInner({
     )
   }, [mode, setNodes])
 
+  // 实测尺寸 key：只在「全部节点已测量且尺寸集合变化」时换代。
+  // 节点数据/状态更新（预览帧、状态着色）不改变节点引用尺寸，key 引用保持稳定，
+  // 使下面的重排 effect 不被高频数据更新唤醒
+  const measuredSizeKey = useMemo(() => {
+    if (nodes.length === 0) return ''
+    if (!nodes.every((n) => n.measured?.width && n.measured?.height)) return ''
+    return (
+      direction +
+      '|' +
+      nodes
+        .map((n) => `${n.id}:${Math.round(n.measured!.width!)}x${Math.round(n.measured!.height!)}`)
+        .join('|')
+    )
+  }, [nodes, direction])
+
   // 按实测尺寸重排：首帧布局只能按估算尺寸占位，组件挂载/详情展开后节点实际
   // 尺寸会变化（React Flow 自动测量到 node.measured），此处检测到变化后重跑 ELK，
   // 避免节点重叠。key 不含位置，重排只改 position 不改变 measured，因此不会循环。
@@ -581,26 +596,23 @@ function WorkflowCanvasInner({
   // 同一 key 提前 return，同时 cleanup 把那轮还在飞的布局置为 cancelled——两个
   // 都落不了地，画布就永久停在上一次（估算尺寸）的位置上，节点看起来挤成一团，
   // 直到手动收缩再展开改变实测尺寸 key 才自愈。
+  //
+  // effect 依赖 memo 化的 measuredSizeKey 而非整个 nodes/edges：否则预览帧等高频
+  // 更新每次都取消并重建防抖定时器，ELK 重排会被持续事件流饿死（永远等不到
+  // 120ms 静默窗口）。布局输入取防抖触发时刻 ref 镜像的最新节点/边。
   useEffect(() => {
     if (staggeringRef.current) return
-    if (nodes.length === 0) return
-    if (!nodes.every((n) => n.measured?.width && n.measured?.height)) return
-    const key =
-      direction +
-      '|' +
-      nodes
-        .map((n) => `${n.id}:${Math.round(n.measured!.width!)}x${Math.round(n.measured!.height!)}`)
-        .join('|')
-    if (key === layoutKeyRef.current) return
+    if (!measuredSizeKey) return
+    if (measuredSizeKey === layoutKeyRef.current) return
 
     let cancelled = false
     // 收缩/展开是 300ms 的 CSS 过渡，ResizeObserver 期间会上报一长串中间尺寸；
     // 防抖到尺寸稳定后再跑 ELK，避免中间态布局反复抢占最终布局
     const timer = setTimeout(() => {
-      autoLayout(nodes, edges, { direction })
+      autoLayout(nodesRef.current, edgesRef.current, { direction })
         .then(({ nodes: layoutedNodes, edges: layoutedEdges }) => {
           if (cancelled) return
-          layoutKeyRef.current = key
+          layoutKeyRef.current = measuredSizeKey
           setNodes(layoutedNodes)
           setEdges(layoutedEdges)
         })
@@ -614,15 +626,17 @@ function WorkflowCanvasInner({
       cancelled = true
       clearTimeout(timer)
     }
-  }, [nodes, edges, direction, layoutEpoch, setNodes, setEdges])
+  }, [measuredSizeKey, direction, layoutEpoch, setNodes, setEdges])
 
   // 实时同步执行状态：空状态表（退出回放态/新执行开始）时全量复位为 idle，
   // 不能 early-return，否则上一轮的着色会残留在节点上
   useEffect(() => {
-    setNodes((nds) =>
-      nds.map((node) => {
+    setNodes((nds) => {
+      let changed = false
+      const next = nds.map((node) => {
         const status = nodeStatuses[node.id] || 'idle'
         if (status !== node.data.status) {
+          changed = true
           return {
             ...node,
             data: { ...node.data, status },
@@ -630,24 +644,36 @@ function WorkflowCanvasInner({
         }
         return node
       })
-    )
+      return changed ? next : nds
+    })
 
-    setEdges((eds) =>
-      eds.map((edge) => {
+    setEdges((eds) => {
+      let changed = false
+      const next = eds.map((edge) => {
         const animated = isEdgeActive(edge, nodeStatuses, nodeCompletedAt, nodePrevCompletedAt)
+        const traversed = isEdgeTraversed(edge.source, edge.target, nodeStatuses, nodeCompletedAt)
+        const status = nodeStatuses[edge.target] === 'failed' ? 'failed' : 'normal'
+        // 复杂图中若绕行后仍有轻微交叉，执行中的路径优先保持在节点上方
+        const zIndex = animated ? 10 : 0
+        // 引用保护：可视字段全未变化时返回原边——否则每个节点事件都让所有边
+        // 换代，GradientEdge 的 memo 全灭（连带 MiniMap 重渲染）
+        if (
+          edge.data?.animated === animated &&
+          edge.data?.traversed === traversed &&
+          edge.data?.status === status &&
+          (edge.zIndex ?? 0) === zIndex
+        ) {
+          return edge
+        }
+        changed = true
         return {
           ...edge,
-          // 复杂图中若绕行后仍有轻微交叉，执行中的路径优先保持在节点上方
-          zIndex: animated ? 10 : 0,
-          data: {
-            ...edge.data,
-            animated,
-            traversed: isEdgeTraversed(edge.source, edge.target, nodeStatuses, nodeCompletedAt),
-            status: nodeStatuses[edge.target] === 'failed' ? 'failed' : 'normal',
-          },
+          zIndex,
+          data: { ...edge.data, animated, traversed, status },
         }
       })
-    )
+      return changed ? next : eds
+    })
   }, [nodeStatuses, nodeCompletedAt, nodePrevCompletedAt, setNodes, setEdges])
 
   // 同步节点运行时数据（入参/返回/实时预览）：退出回放态时 nodeRuntimeData 清空，
@@ -1324,7 +1350,15 @@ function WorkflowCanvasInner({
           )}
         </button>
         <button
-          onClick={() => setMode((m) => (m === 'preview' ? 'edit' : 'preview'))}
+          onClick={() => {
+            const next = mode === 'preview' ? 'edit' : 'preview'
+            // 进入编辑模式时退出回放态：编辑对象是流水线模板本身而非执行快照，
+            // 清除选中执行（状态着色/运行时数据/日志过滤随 selectExecutionAndSync 一并复位）
+            if (next === 'edit' && selectedExecutionId) {
+              void selectExecutionAndSync(null)
+            }
+            setMode(next)
+          }}
           className={`p-1.5 rounded-md flex-shrink-0 transition-colors ${
             mode === 'edit'
               ? 'text-cyan-300 bg-cyan-400/15 hover:bg-cyan-400/25'

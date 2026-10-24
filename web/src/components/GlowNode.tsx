@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { motion } from 'framer-motion'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
 import { ChevronDown, ChevronUp } from 'lucide-react'
@@ -82,6 +83,9 @@ function toWidgetExecution(exec: ExecutionStatus | null): NodeWidgetExecution | 
     metadata: exec.metadata,
   }
 }
+
+// 无引用时的稳定空数组：避免 selector 闭包每次渲染换新引用
+const EMPTY_REFS: string[] = []
 
 const statusConfig = {
   idle: { color: '#94a3b8', glow: 'none' },
@@ -180,8 +184,41 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   const runningHere =
     isExecuting && (!runningWorkflowId || runningWorkflowId === currentWorkflowId)
   const pendingDuringRun = runningHere && status === 'idle'
-  // 仅带 UI 组件的节点订阅全图运行时数据：解析 {{ 节点.字段 }} 绑定的运行时值
-  const nodeRuntimeData = useWorkflowStore((s) => (hasUI ? s.nodeRuntimeData : null))
+  // 仅带 UI 组件的节点订阅运行时数据，且收窄到本节点 paramSources 实际引用的
+  // 上游节点输出键（kind === 'node' 的 nodeId.field）：若订阅整个 nodeRuntimeData
+  // 映射，任何节点的预览帧/输出更新都会换代整个 map，唤醒所有带 UI 的节点重渲染
+  // （连带 widgetProps 的 JSON.stringify diff），这里用引用键数组 + 浅比较保证只有
+  // 被引用的上游输出真正变化时本组件才重渲染
+  const referencedKeys = useMemo(() => {
+    const src = nodeData.paramSources
+    if (!hasUI || !src) return EMPTY_REFS
+    const keys: string[] = []
+    for (const s of Object.values(src)) {
+      if (s.kind !== 'node' || !s.nodeId || !s.field) continue
+      keys.push(`${s.nodeId}.${s.field}`)
+    }
+    return keys.length ? keys.sort() : EMPTY_REFS
+  }, [hasUI, nodeData.paramSources])
+  const referencedValues = useWorkflowStore(
+    useShallow((s) =>
+      referencedKeys.map((k) => {
+        const dot = k.indexOf('.')
+        return s.nodeRuntimeData[k.slice(0, dot)]?.outputs?.[k.slice(dot + 1)]
+      }),
+    ),
+  )
+  // 引用键 → 值 的索引，供 paramSources 合并时按 nodeId.field 查询
+  const runtimeOutputs = useMemo(() => {
+    if (referencedKeys.length === 0) return null
+    const out: Record<string, Record<string, string | undefined>> = {}
+    referencedKeys.forEach((k, i) => {
+      const dot = k.indexOf('.')
+      const nodeId = k.slice(0, dot)
+      const field = k.slice(dot + 1)
+      ;(out[nodeId] ||= {})[field] = referencedValues[i]
+    })
+    return out
+  }, [referencedKeys, referencedValues])
   // 订阅主题偏好，切换主题时重渲染 widget
   useSettingsStore((s) => s.systemSettings.theme)
 
@@ -193,7 +230,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
     for (const [key, s] of Object.entries(src)) {
       if (s.kind !== 'node' || !s.nodeId || !s.field) continue
       // 优先实时数据（执行中/回放），编辑态回退最近一次成功执行的输出
-      const rv = nodeRuntimeData?.[s.nodeId]?.outputs?.[s.field]
+      const rv = runtimeOutputs?.[s.nodeId]?.[s.field]
         ?? nodeData.lastOutputs?.[s.nodeId]?.[s.field]
       if (rv !== undefined && rv !== s.runtimeValue) {
         if (merged === src) merged = { ...src }
@@ -201,7 +238,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
       }
     }
     return merged
-  }, [nodeData.paramSources, nodeData.lastOutputs, nodeRuntimeData])
+  }, [nodeData.paramSources, nodeData.lastOutputs, runtimeOutputs])
 
   const widgetProps = useMemo<NodeWidgetProps>(
     () => ({
@@ -290,8 +327,11 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
             ? `0 0 20px ${config.color}40, inset 0 1px 0 rgb(var(--color-ink) / 0.05)`
             : status === 'running'
               // 静态边缘光：闪烁交给 .node-neon-ring / .node-neon-halo 两层动画
-              ? '0 0 22px rgba(34,211,238,0.55), 0 0 46px rgba(34,211,238,0.28), 0 0 72px rgba(168,85,247,0.26), inset 0 1px 0 rgb(var(--color-ink) / 0.05)'
-              : 'inset 0 1px 0 rgb(var(--color-ink) / 0.05)',
+              ? '0 0 44px rgba(34,211,238,0.9), 0 0 92px rgba(34,211,238,0.5), 0 0 144px rgba(168,85,247,0.45), inset 0 1px 0 rgb(var(--color-ink) / 0.05)'
+              : status === 'failed'
+                // 失败是终态：静态红光常亮，不做呼吸闪烁
+                ? '0 0 44px rgba(251,113,133,0.9), 0 0 92px rgba(251,113,133,0.55), inset 0 1px 0 rgb(var(--color-ink) / 0.05)'
+                : 'inset 0 1px 0 rgb(var(--color-ink) / 0.05)',
         }}
       >
         {/* 顶部彩色条 */}
