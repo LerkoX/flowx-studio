@@ -55,3 +55,57 @@ Executors:
 		t.Fatalf("Validate() error = %v, want undefined executor", err)
 	}
 }
+
+func TestWorkflowValidator_FlowchartHeaderAccepted(t *testing.T) {
+	yamlConfig := `Name: flowchart-demo
+Graph: |
+  flowchart TD
+    [*] --> A
+    subgraph G[分组]
+      A --> B
+    end
+    B -->|{{ iteration < 3 }}| A
+    B --> [*]
+Nodes:
+  A:
+    executor: local-shell
+    steps:
+      - name: run
+        run: echo a
+  B:
+    executor: local-shell
+    steps:
+      - name: run
+        run: echo b
+Executors:
+  local-shell:
+    type: local
+`
+	if err := NewWorkflowValidator().Validate(yamlConfig); err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+}
+
+func TestWorkflowValidator_MissingHeaderStillRejected(t *testing.T) {
+	yamlConfig := `Name: bad
+Graph: |
+  A --> B
+Nodes:
+  A:
+    executor: local-shell
+    steps:
+      - name: run
+        run: echo a
+  B:
+    executor: local-shell
+    steps:
+      - name: run
+        run: echo b
+Executors:
+  local-shell:
+    type: local
+`
+	if err := NewWorkflowValidator().Validate(yamlConfig); err == nil {
+		t.Fatal("Validate() expected error for missing diagram header")
+	}
+}

@@ -20,7 +20,8 @@ import { useWorkflowStore } from '@/stores/workflowStore'
 import { useExecutionStore } from '@/stores/executionStore'
 import { syncCanvasStatusesFromExecutionNodes, selectExecutionAndSync } from './executionSelection'
 import { useIsMobile } from '@/hooks/useMediaQuery'
-import { parseWorkflowGraph, parseNodeRefs, parseNodeNames, parseNodeParams, parseParamSources } from '@/utils/mermaidParser'
+import { parseWorkflowGraph, parseNodeRefs, parseNodeNames, parseNodeParams, parseParamSources, type ParsedGroup } from '@/utils/mermaidParser'
+import GroupFrames from './GroupFrames'
 import { updateWorkflow, getWorkflow, getWorkflowExecutors, getExecutions, getExecution, getExecutionMedia } from '@/services/workflowService'
 import { resolveNodes } from '@/services/nodeService'
 import type { NodeDefinition } from '@/types/node'
@@ -109,6 +110,8 @@ function WorkflowCanvasInner({
 }) {
   const { t } = useTranslation()
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([])
+  // flowchart subgraph 分组（stateDiagram 图恒为空数组，不渲染分组框）
+  const [graphGroups, setGraphGroups] = useState<ParsedGroup[]>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([])
   const [direction, setDirection] = useState<'TB' | 'LR'>('LR')
   // preview：只能平移画布、切换布局方向；edit：额外可拖动节点、编辑参数
@@ -120,6 +123,9 @@ function WorkflowCanvasInner({
   // 当前画布节点/边镜像：图解析回调是异步的，diff 增删节点时不能用渲染闭包快照
   const nodesRef = useRef<Node[]>([])
   const edgesRef = useRef<Edge[]>([])
+  // 分组镜像：实测尺寸重排的 effect 依赖不含 graphGroups，经 ref 读最新值
+  const graphGroupsRef = useRef<ParsedGroup[]>([])
+  graphGroupsRef.current = graphGroups
   // 外部更新（workflow.updated SSE）回读最新流水线定义的防抖句柄
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // 新增节点逐个入场期间为 true：暂停「实测尺寸重排」，避免部分图重排抖动
@@ -356,7 +362,8 @@ function WorkflowCanvasInner({
     const staggerTimers: ReturnType<typeof setTimeout>[] = []
 
     parseWorkflowGraph(sourceYaml)
-      .then(async ({ nodes: parsedNodes, edges: parsedEdges }) => {
+      .then(async ({ nodes: parsedNodes, edges: parsedEdges, groups: parsedGroups }) => {
+        setGraphGroups(parsedGroups ?? [])
         // 本次重建的位置全部来自估算尺寸（rawNodes 是全新对象，没有 measured，
         // AutoLayout 只能按 ui 配置占位），此前那次「按实测尺寸重排」的去重 key
         // 随之失效：若不清空，重建后实测尺寸与上一份恰好相同时（折叠态切换
@@ -427,7 +434,7 @@ function WorkflowCanvasInner({
           },
         }))
 
-        const { nodes: layoutedNodes, edges: layoutedEdges } = await autoLayout(rawNodes, rawEdges, { direction })
+        const { nodes: layoutedNodes, edges: layoutedEdges } = await autoLayout(rawNodes, rawEdges, { direction, groups: parsedGroups })
         if (cancelled) return
         // 与当前画布 diff：后台（CLI/API）更新带来的新增节点逐个延迟挂载，
         // 配合节点组件的入场弹簧动画形成依次出现的丝滑效果；
@@ -550,6 +557,7 @@ function WorkflowCanvasInner({
         console.error('Failed to parse workflow graph:', err)
         setNodes([])
         setEdges([])
+        setGraphGroups([])
       })
 
     return () => {
@@ -609,7 +617,7 @@ function WorkflowCanvasInner({
     // 收缩/展开是 300ms 的 CSS 过渡，ResizeObserver 期间会上报一长串中间尺寸；
     // 防抖到尺寸稳定后再跑 ELK，避免中间态布局反复抢占最终布局
     const timer = setTimeout(() => {
-      autoLayout(nodesRef.current, edgesRef.current, { direction })
+      autoLayout(nodesRef.current, edgesRef.current, { direction, groups: graphGroupsRef.current })
         .then(({ nodes: layoutedNodes, edges: layoutedEdges }) => {
           if (cancelled) return
           layoutKeyRef.current = measuredSizeKey
@@ -1257,6 +1265,9 @@ function WorkflowCanvasInner({
             }}
           />
         )}
+
+        {/* flowchart subgraph 分组背景框（覆盖层，位于节点/边之下） */}
+        <GroupFrames groups={graphGroups} />
 
         {/* 小地图：桌面/移动端均显示；移动端抬高避开底部 Tab 栏 */}
         <MiniMap

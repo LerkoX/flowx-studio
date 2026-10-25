@@ -85,15 +85,25 @@ type graphEdge struct {
 	suffix string // ": label" 部分（含冒号），无则为空
 }
 
-// parseEdgeLine 解析缩进的 mermaid 行；非迁移行（如 stateDiagram-v2 头）返回 false
+// parseEdgeLine 解析缩进的 mermaid 行；非迁移行（如 stateDiagram-v2 头、
+// flowchart 的 subgraph/end 行）返回 false。
+// 同时兼容两种边语法：
+//   stateDiagram: A --> B: label
+//   flowchart:    A[文本] -->|label| B
 func parseEdgeLine(line string) (graphEdge, bool) {
 	trimmed := strings.TrimSpace(line)
 	idx := strings.Index(trimmed, "-->")
 	if idx < 0 {
 		return graphEdge{}, false
 	}
-	source := strings.TrimSpace(trimmed[:idx])
+	source := stripInlineNodeDef(strings.TrimSpace(trimmed[:idx]))
 	rest := strings.TrimSpace(trimmed[idx+3:])
+	// flowchart 管道标签：-->|label| B，标签剥离后丢弃（add-edge 重写时不保留）
+	if strings.HasPrefix(rest, "|") {
+		if end := strings.Index(rest[1:], "|"); end >= 0 {
+			rest = strings.TrimSpace(rest[1+end+1:])
+		}
+	}
 	target := rest
 	suffix := ""
 	// 目标节点 ID 到冒号（label）或行尾为止
@@ -101,10 +111,19 @@ func parseEdgeLine(line string) (graphEdge, bool) {
 		target = strings.TrimSpace(rest[:ci])
 		suffix = rest[ci:]
 	}
+	target = stripInlineNodeDef(target)
 	if source == "" || target == "" {
 		return graphEdge{}, false
 	}
 	return graphEdge{source: source, target: target, suffix: suffix}, true
+}
+
+// stripInlineNodeDef 去掉 flowchart 行内节点定义的括号部分：A[文本] → A
+func stripInlineNodeDef(id string) string {
+	if bi := strings.IndexAny(id, "[({"); bi >= 0 {
+		return strings.TrimSpace(id[:bi])
+	}
+	return id
 }
 
 // graphIndent 取首条迁移行的前导缩进，新增边保持同风格

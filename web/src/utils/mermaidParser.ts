@@ -17,6 +17,14 @@ export interface ParsedEdge {
 export interface ParsedGraph {
   nodes: ParsedNode[]
   edges: ParsedEdge[]
+  /** flowchart subgraph 分组（仅 flowchart/graph 图头时存在）；nodeIds 为组内成员节点 ID */
+  groups?: ParsedGroup[]
+}
+
+export interface ParsedGroup {
+  id: string
+  title: string
+  nodeIds: string[]
 }
 
 // mermaid 体积较大（~600KB），动态导入按需加载，避免拖慢首屏
@@ -49,7 +57,119 @@ export async function parseWorkflowGraph(yamlConfig: string): Promise<ParsedGrap
     throw new Error('Invalid YAML: missing Graph section')
   }
 
+  const firstLine = graph.trim().split('\n', 1)[0].trim()
+  if (/^(flowchart|graph)(\s|$)/.test(firstLine)) {
+    return parseFlowchart(graph)
+  }
   return parseStateDiagram(graph)
+}
+
+/**
+ * 解析 flowchart/graph 图定义（支持 subgraph 分组）。
+ *
+ * flowchart 语法没有 [*] 起止伪状态，FlowX 约定沿用 stateDiagram 写法：
+ * [*] --> X 标记入口、X --> [*] 标记出口。预处理阶段把它们映射为
+ * __start__/__end__ 虚拟节点，与 stateDiagram 路径的画布表现一致。
+ * subgraph 仅作视觉分组，成员关系通过 groups 返回，边全部拍平。
+ */
+async function parseFlowchart(graph: string): Promise<ParsedGraph> {
+  const mermaid = await getMermaid()
+
+  // [*] 起点/终点 → __start__/__end__（flowchart 解析器只接受 \w+ 节点 ID）
+  const preprocessed = graph
+    .split('\n')
+    .map((line) => {
+      let out = line.replace(/^(\s*)\[\*\](\s*-->)/, '$1__start__$2')
+      out = out.replace(/(-->(?:\|[^|]*\|)?\s*)\[\*\](\s*)$/, '$1__end__$2')
+      // mermaid 官方解析器对含 {{ }}/< 等特殊字符的管道标签要求加引号，
+      // 未加引号的标签自动补上（后端 mermaid-check 两种写法都接受）
+      out = out.replace(/\|([^"|][^|]*)\|/g, (_m, label) => `|"${label}"|`)
+      return out
+    })
+    .join('\n')
+
+  const diagram = await mermaid.mermaidAPI.getDiagramFromText(preprocessed)
+  if (diagram.type !== 'flowchart-v2' && diagram.type !== 'flowchart') {
+    throw new Error(`Graph must be a flowchart, got: ${diagram.type}`)
+  }
+
+  const db = diagram.db as {
+    getVertices(): Map<string, { id: string; text?: string; label?: string }>
+    getEdges(): Array<{ start: string; end: string; text?: string }>
+    getSubGraphs(): Array<{ id: string; title: string; nodes: string[] }>
+  }
+
+  const vertices = db.getVertices()
+  const rawEdges = db.getEdges()
+  const subGraphs = db.getSubGraphs()
+
+  const nodesMap = new Map<string, ParsedNode>()
+  const edges: ParsedEdge[] = []
+
+  for (const [id, v] of vertices) {
+    if (id === '__start__' || id === '__end__') continue
+    const label = (v.text || v.label || id).trim() || id
+    nodesMap.set(id, { id, label })
+  }
+
+  const extractLabel = (text?: string): string | undefined => {
+    if (!text) return undefined
+    // mermaid 对标签文本做 HTML 转义（如 < → &lt;），还原后再剥离模板符号
+    const unescaped = text
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, '&')
+    const stripped = unescaped.replace(/^\{\{\s*/, '').replace(/\s*\}\}$/, '').trim()
+    return stripped || undefined
+  }
+
+  let hasStartEdge = false
+  let hasEndEdge = false
+  for (const e of rawEdges) {
+    const label = extractLabel(e.text)
+    if (e.start === '__start__') {
+      if (nodesMap.has(e.end)) {
+        hasStartEdge = true
+        edges.push({ source: '__start__', target: e.end, label })
+      }
+      continue
+    }
+    if (e.end === '__end__') {
+      if (nodesMap.has(e.start)) {
+        hasEndEdge = true
+        edges.push({ source: e.start, target: '__end__', label })
+      }
+      continue
+    }
+    if (nodesMap.has(e.start) && nodesMap.has(e.end)) {
+      edges.push({ source: e.start, target: e.end, label })
+    }
+  }
+
+  if (hasStartEdge) nodesMap.set('__start__', { id: '__start__', label: 'Start' })
+  if (hasEndEdge) nodesMap.set('__end__', { id: '__end__', label: 'End' })
+
+  const nodes: ParsedNode[] = []
+  const start = nodesMap.get('__start__')
+  const end = nodesMap.get('__end__')
+  if (start) nodes.push(start)
+  for (const [id, node] of nodesMap) {
+    if (id !== '__start__' && id !== '__end__') nodes.push(node)
+  }
+  if (end) nodes.push(end)
+
+  // subgraph 成员关系（nodes 数组可能混入嵌套子组 ID，过滤只留真实节点）
+  const groups: ParsedGroup[] = subGraphs
+    .map((g) => ({
+      id: g.id,
+      title: (g.title || g.id).replace(/^"|"$/g, ''),
+      nodeIds: g.nodes.filter((nid) => nodesMap.has(nid) && nid !== '__start__' && nid !== '__end__'),
+    }))
+    .filter((g) => g.nodeIds.length > 0)
+
+  return { nodes, edges, groups: groups.length > 0 ? groups : undefined }
 }
 
 /**

@@ -91,14 +91,17 @@ func (v *WorkflowValidator) validateGraph(graph string) error {
 	foundHeader := false
 	foundTransition := false
 
-	transitionRegex := regexp.MustCompile(`^\s*(\[\*\]|[\w-]+)\s*-->\s*(\[\*\]|[\w-]+)`)
+	// 兼容 stateDiagram（A --> B: label）与 flowchart（A[文本] -->|label| B）两种边语法
+	transitionRegex := regexp.MustCompile(`^\s*(\[\*\]|[\w-]+(\[[^\]]*\])?)\s*-->(\|[^|]*\|)?\s*(\[\*\]|[\w-]+(\[[^\]]*\])?)`)
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "%%") {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "stateDiagram") {
+		if strings.HasPrefix(trimmed, "stateDiagram") ||
+			trimmed == "flowchart" || strings.HasPrefix(trimmed, "flowchart ") ||
+			trimmed == "graph" || strings.HasPrefix(trimmed, "graph ") {
 			foundHeader = true
 			continue
 		}
@@ -108,7 +111,7 @@ func (v *WorkflowValidator) validateGraph(graph string) error {
 	}
 
 	if !foundHeader {
-		return fmt.Errorf("'Graph' must start with 'stateDiagram-v2'")
+		return fmt.Errorf("'Graph' must start with 'stateDiagram-v2' or 'flowchart <方向>'（如 flowchart TD）")
 	}
 	if !foundTransition {
 		return fmt.Errorf("'Graph' must contain at least one state transition (e.g. A --\u003e B)")

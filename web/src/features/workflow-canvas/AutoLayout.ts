@@ -1,11 +1,17 @@
 import ELK, { type ELK as ElkApi, type ElkExtendedEdge, type ElkNode, type ElkPoint } from 'elkjs/lib/elk-api.js'
 import elkWorkerUrl from 'elkjs/lib/elk-worker.min.js?url'
 import type { Node, Edge } from '@xyflow/react'
+import type { ParsedGroup } from '@/utils/mermaidParser'
 
 const NODE_WIDTH = 220
 const NODE_HEIGHT = 100
 const RANK_SEP = 64
 const NODE_SEP = 28
+
+// 分组内边距：与 GroupFrames 的 PAD/TITLE_H 对齐（顶部多留标题胶囊高度），
+// 使 ELK 算出的组边界与前端按成员位置画的框基本一致
+const GROUP_PAD_SIDE = 20
+const GROUP_PAD_TOP = 50
 
 // 内嵌 UI 组件时节点卡片的额外占位（内边距 + 边框 + 间距）
 const WIDGET_PAD_X = 28
@@ -70,44 +76,59 @@ function routePoints(edge: ElkExtendedEdge): ElkPoint[] | undefined {
  * 使用 ELK Layered 做全局图布局：节点分层、交叉优化、节点坐标和正交连线路由
  * 在同一次布局中完成，比「dagre 摆节点 + React Flow 各自画贝塞尔线」更接近
  * Mermaid/工程流程图的整齐效果。
+ *
+ * 传入 groups（flowchart subgraph 分组）时走 compound 层级布局：每组作为
+ * 复合节点装载成员，跨组边经 INCLUDE_CHILDREN 参与全局分层——各组在画布上
+ * 占据独立区域，GroupFrames 按成员位置画出的包围盒不会互相重叠。
  */
 export async function autoLayout(
   nodes: Node[],
   edges: Edge[],
-  options: { direction?: 'TB' | 'LR' } = {}
+  options: { direction?: 'TB' | 'LR'; groups?: ParsedGroup[] } = {}
 ): Promise<{ nodes: Node[]; edges: Edge[] }> {
-  const { direction = 'TB' } = options
+  const { direction = 'TB', groups } = options
 
   const sizes = new Map<string, Size>()
+  const leafOf = (id: string): ElkNode => {
+    const size = nodeSize(nodes.find((n) => n.id === id)!)
+    sizes.set(id, size)
+    return { id, width: size.width, height: size.height }
+  }
+
+  // 有效分组：成员节点必须真实存在；一个节点只归入首个包含它的组，
+  // 其余出现位置剔除（防止嵌套/重复分组把同一节点塞进多个 compound）
+  const nodeIds = new Set(nodes.map((n) => n.id))
+  const claimed = new Set<string>()
+  const validGroups = (groups ?? [])
+    .map((g) => ({
+      ...g,
+      nodeIds: g.nodeIds.filter((id) => nodeIds.has(id) && !claimed.has(id) && claimed.add(id)),
+    }))
+    .filter((g) => g.nodeIds.length > 0)
+
+  const rootLayoutOptions: Record<string, string> = {
+    'elk.algorithm': 'layered',
+    'elk.direction': direction === 'LR' ? 'RIGHT' : 'DOWN',
+    'elk.edgeRouting': 'ORTHOGONAL',
+    'elk.layered.layering.strategy': 'NETWORK_SIMPLEX',
+    'elk.layered.crossingMinimization.strategy': 'LAYER_SWEEP',
+    'elk.layered.nodePlacement.strategy': 'NETWORK_SIMPLEX',
+    // 尽量保留 Mermaid 中节点/连线的声明顺序，减少同层节点无意义交换
+    'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
+    'elk.spacing.nodeNode': String(NODE_SEP),
+    'elk.layered.spacing.nodeNodeBetweenLayers': String(RANK_SEP),
+    'elk.spacing.edgeNode': '24',
+    'elk.spacing.edgeEdge': '12',
+    'elk.layered.spacing.edgeNodeBetweenLayers': '24',
+    'elk.layered.spacing.edgeEdgeBetweenLayers': '12',
+    'elk.separateConnectedComponents': 'true',
+    'elk.padding': '[top=24,left=24,bottom=24,right=24]',
+  }
+
   const graph: ElkNode = {
     id: 'root',
-    layoutOptions: {
-      'elk.algorithm': 'layered',
-      'elk.direction': direction === 'LR' ? 'RIGHT' : 'DOWN',
-      'elk.edgeRouting': 'ORTHOGONAL',
-      'elk.layered.layering.strategy': 'NETWORK_SIMPLEX',
-      'elk.layered.crossingMinimization.strategy': 'LAYER_SWEEP',
-      'elk.layered.nodePlacement.strategy': 'NETWORK_SIMPLEX',
-      // 尽量保留 Mermaid 中节点/连线的声明顺序，减少同层节点无意义交换
-      'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
-      'elk.spacing.nodeNode': String(NODE_SEP),
-      'elk.layered.spacing.nodeNodeBetweenLayers': String(RANK_SEP),
-      'elk.spacing.edgeNode': '24',
-      'elk.spacing.edgeEdge': '12',
-      'elk.layered.spacing.edgeNodeBetweenLayers': '24',
-      'elk.layered.spacing.edgeEdgeBetweenLayers': '12',
-      'elk.separateConnectedComponents': 'true',
-      'elk.padding': '[top=24,left=24,bottom=24,right=24]',
-    },
-    children: nodes.map((node) => {
-      const size = nodeSize(node)
-      sizes.set(node.id, size)
-      return {
-        id: node.id,
-        width: size.width,
-        height: size.height,
-      }
-    }),
+    layoutOptions: rootLayoutOptions,
+    children: [],
     edges: edges.map((edge) => ({
       id: edge.id,
       sources: [edge.source],
@@ -115,9 +136,41 @@ export async function autoLayout(
     })),
   }
 
+  if (validGroups.length > 0) {
+    // 分组感知：每组建成 ELK compound node，INCLUDE_CHILDREN 让跨组边参与
+    // 全局分层且坐标输出在根坐标系；布局后成员坐标是组内相对值，需累加
+    // 祖先偏移拍平回绝对坐标
+    rootLayoutOptions['elk.hierarchyHandling'] = 'INCLUDE_CHILDREN'
+    graph.children = [
+      ...validGroups.map((g) => ({
+        id: `__group__${g.id}`,
+        layoutOptions: {
+          'elk.padding': `[top=${GROUP_PAD_TOP},left=${GROUP_PAD_SIDE},bottom=${GROUP_PAD_SIDE},right=${GROUP_PAD_SIDE}]`,
+        },
+        children: g.nodeIds.map(leafOf),
+      })),
+      ...nodes.filter((n) => !claimed.has(n.id)).map((n) => leafOf(n.id)),
+    ]
+  } else {
+    graph.children = nodes.map((n) => leafOf(n.id))
+  }
+
   const elk = await getElk()
   const layouted = await elk.layout(graph)
-  const layoutedNodesById = new Map((layouted.children ?? []).map((child) => [child.id, child]))
+
+  const layoutedNodesById = new Map<string, ElkNode>()
+  const flatten = (children: ElkNode[] | undefined, offsetX: number, offsetY: number) => {
+    for (const child of children ?? []) {
+      const absX = offsetX + (child.x ?? 0)
+      const absY = offsetY + (child.y ?? 0)
+      if (child.children && child.children.length > 0) {
+        flatten(child.children, absX, absY)
+      } else {
+        layoutedNodesById.set(child.id, { ...child, x: absX, y: absY })
+      }
+    }
+  }
+  flatten(layouted.children, 0, 0)
   const layoutedEdgesById = new Map((layouted.edges ?? []).map((edge) => [edge.id, edge]))
 
   const layoutedNodes = nodes.map((node) => {

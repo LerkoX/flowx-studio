@@ -98,3 +98,78 @@ describe('autoLayout primary parent anchoring', () => {
     expect(Math.abs(x('EmptyLatent') - x('Ensure'))).toBeLessThan(180)
   })
 })
+
+describe('autoLayout subgraph groups', () => {
+  it('分组节点经 compound 布局后各组包围盒互不重叠', async () => {
+    // 两组各自成链，跨组边交错连接：扁平布局下两组成员会在同层交错、
+    // 包围盒重叠；compound 布局必须把各组聚成独立区域
+    const nodes = [
+      node('__start__'),
+      node('A1'),
+      node('A2'),
+      node('A3'),
+      node('B1'),
+      node('B2'),
+      node('B3'),
+      node('__end__'),
+    ]
+    const edges = [
+      edge('__start__', 'A1'),
+      edge('__start__', 'B1'),
+      edge('A1', 'A2'),
+      edge('A2', 'A3'),
+      edge('B1', 'B2'),
+      edge('B2', 'B3'),
+      // 跨组往返边：最能诱发扁平布局交错
+      edge('A1', 'B2'),
+      edge('B1', 'A2'),
+      edge('A3', '__end__'),
+      edge('B3', '__end__'),
+    ]
+
+    for (const direction of ['TB', 'LR'] as const) {
+      const result = await autoLayout(nodes, edges, {
+        direction,
+        groups: [
+          { id: 'gA', title: '组A', nodeIds: ['A1', 'A2', 'A3'] },
+          { id: 'gB', title: '组B', nodeIds: ['B1', 'B2', 'B3'] },
+        ],
+      })
+
+      expect(result.edges.every((item) => Array.isArray(item.data?.routePoints))).toBe(true)
+
+      const box = (ids: string[]) => {
+        let minX = Infinity
+        let minY = Infinity
+        let maxX = -Infinity
+        let maxY = -Infinity
+        for (const id of ids) {
+          const n = result.nodes.find((item) => item.id === id)!
+          minX = Math.min(minX, n.position.x)
+          minY = Math.min(minY, n.position.y)
+          maxX = Math.max(maxX, n.position.x + 220)
+          maxY = Math.max(maxY, n.position.y + 100)
+        }
+        return { minX, minY, maxX, maxY }
+      }
+      const a = box(['A1', 'A2', 'A3'])
+      const b = box(['B1', 'B2', 'B3'])
+      const overlap = a.minX < b.maxX && b.minX < a.maxX && a.minY < b.maxY && b.minY < a.maxY
+      expect(overlap).toBe(false)
+    }
+  })
+
+  it('重复/嵌套成员只归入首个组，节点不丢失', async () => {
+    const result = await autoLayout(
+      [node('A1'), node('A2'), node('B1')],
+      [edge('A1', 'A2'), edge('A2', 'B1')],
+      {
+        groups: [
+          { id: 'gA', title: 'A', nodeIds: ['A1', 'A2'] },
+          { id: 'gB', title: 'B', nodeIds: ['A2', 'B1'] }, // A2 已归入 gA，应被剔除
+        ],
+      },
+    )
+    expect(result.nodes.map((n) => n.id).sort()).toEqual(['A1', 'A2', 'B1'])
+  })
+})

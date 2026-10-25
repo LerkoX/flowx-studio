@@ -41,8 +41,8 @@ Graph: |
     expect(nodes.find((n) => n.id === 'A')?.label).toBe('拉取数据')
   })
 
-  it('throws on non-stateDiagram graph', async () => {
-    const y = 'Name: demo\nGraph: |\n  flowchart LR\n    A --> B\n'
+  it('throws on unsupported diagram type', async () => {
+    const y = 'Name: demo\nGraph: |\n  sequenceDiagram\n    A->>B: hi\n'
     await expect(parseWorkflowGraph(y)).rejects.toThrow('stateDiagram')
   })
 
@@ -202,5 +202,90 @@ Nodes:
   it('非法 YAML 返回空对象', () => {
     expect(parseParamSources('invalid: [yaml')).toEqual({})
     expect(parseParamSources('')).toEqual({})
+  })
+})
+
+describe('parseWorkflowGraph (flowchart)', () => {
+  it('extracts nodes and edges with start/end terminals', async () => {
+    const y = `
+Name: demo
+Graph: |
+  flowchart TD
+    [*] --> A
+    A --> B
+    B --> [*]
+Nodes:
+  A: {executor: local}
+  B: {executor: local}
+`
+    const { nodes, edges } = await parseWorkflowGraph(y)
+    const ids = nodes.map((n) => n.id)
+    expect(ids).toContain('__start__')
+    expect(ids).toContain('A')
+    expect(ids).toContain('B')
+    expect(ids).toContain('__end__')
+    expect(edges).toContainEqual({ source: '__start__', target: 'A' })
+    expect(edges).toContainEqual({ source: 'A', target: 'B' })
+    expect(edges).toContainEqual({ source: 'B', target: '__end__' })
+  })
+
+  it('extracts subgraph groups and flattens inner edges', async () => {
+    const y = `
+Name: demo
+Graph: |
+  flowchart LR
+    [*] --> Load
+    subgraph Mask[蒙版处理]
+      Grow --> Feather
+    end
+    Load --> Grow
+    Feather --> Save
+    Save --> [*]
+Nodes:
+  Load: {executor: local}
+  Grow: {executor: local}
+  Feather: {executor: local}
+  Save: {executor: local}
+`
+    const { nodes, edges, groups } = await parseWorkflowGraph(y)
+    expect(edges).toContainEqual({ source: 'Grow', target: 'Feather' })
+    expect(edges).toContainEqual({ source: 'Load', target: 'Grow' })
+    expect(edges).toContainEqual({ source: 'Feather', target: 'Save' })
+    expect(groups).toBeDefined()
+    expect(groups!.length).toBe(1)
+    expect(groups![0].title).toBe('蒙版处理')
+    expect(groups![0].nodeIds.sort()).toEqual(['Feather', 'Grow'])
+    expect(nodes.length).toBeGreaterThan(0)
+  })
+
+  it('parses conditional edge labels from pipe syntax', async () => {
+    const y = `
+Name: demo
+Graph: |
+  flowchart TD
+    Check -->|{{ iteration < 3 }}| Retry
+    Check --> Done
+Nodes:
+  Check: {executor: local}
+  Retry: {executor: local}
+  Done: {executor: local}
+`
+    const { edges } = await parseWorkflowGraph(y)
+    expect(edges).toContainEqual({ source: 'Check', target: 'Retry', label: 'iteration < 3' })
+    expect(edges).toContainEqual({ source: 'Check', target: 'Done' })
+  })
+
+  it('supports the legacy graph keyword', async () => {
+    const y = `
+Name: demo
+Graph: |
+  graph LR
+    A --> B
+Nodes:
+  A: {executor: local}
+  B: {executor: local}
+`
+    const { edges } = await parseWorkflowGraph(y)
+    expect(edges).toContainEqual({ source: 'A', target: 'B' })
   })
 })

@@ -59,7 +59,8 @@ description: 管理 FlowX Studio 流水线与节点。当用户要求创建/修�
 - YAML 校验失败时按 stderr 的错误详情修正 YAML 后重试（错误文本即重试指令）。
 - 生成 FlowX YAML 时优先用 `config.nodeRef` 引用 `node list` 查到的已有节点，不要内联节点代码。引用支持版本锁定：`name@version` 精确锁定（生产流水线推荐），裸 `name` 解析到该名称的最新版本（import 新版本后行为会漂移）。
 - 节点间传参：flowx.json 模板只允许 `{{ Param.* }}`；上游节点数据在 workflow YAML 节点 `config.params` 中绑定（如 `weatherCity: "{{ GetWeather.city }}"`，实例 ID 用本 YAML `Nodes` 的键）。节点参数上的 `source` 字段标注了推荐来源节点包和输出字段，可依此接线；未绑定的参数回退到 workflow 级 `Param`。详见 `docs/11-node-package.md` 11.7 节。
-- YAML 要求：`Name` 非空；`Nodes` 为非空 map；`Graph` 以 `stateDiagram-v2` 开头且至少一条迁移（支持 `[*]` 起止节点）；内联节点声明的 `executor` 必须在 `Executors` 中定义，`nodeRef` 节点由展开器自动补充。
+- YAML 要求：`Name` 非空；`Nodes` 为非空 map；`Graph` 以 `stateDiagram-v2` 或 `flowchart <方向>`（如 `flowchart TD`，旧写法 `graph TD` 亦可）开头且至少一条迁移（两种图都沿用 `[*]` 起止节点写法）；内联节点声明的 `executor` 必须在 `Executors` 中定义，`nodeRef` 节点由展开器自动补充。
+- **flowchart 支持 subgraph 分组**：`subgraph 组ID[显示名] ... end` 把一组节点包进视觉分组（可嵌套），执行语义与扁平边完全等价（解析时递归拍平），前端画布渲染为紫色虚线背景框。flowchart 条件边写法为 `A -->|{{ expr }}| B`（等价 stateDiagram 的 `A --> B: {{ expr }}`）；节点可带行内定义 `A[显示文本]`，不影响边解析。
 - **节点 ID 仅支持 ASCII**（字母/数字/下划线/连字符）：`Nodes` 的键与 `Graph` 中的节点名禁止使用中文等非 ASCII 字符（底层 mermaid 解析器会静默丢弃含非 ASCII 标识符的边，导致接线断裂、节点变孤立起点）。显示名可用中文——通过节点的 `name` 字段设置（如 `name: 回声`），不影响图解析。
 - **生图/视频等 GPU 流水线的 `inference-ensure` 节点必须填 `expect_resident`**（1.4.0 起为必填参数）：按流水线 loader 节点实际使用的模型填写常驻键清单（checkpoint 写裸名如 `ponyDiffusionV6XL_v6StartWithThisOne`；flux 组件带前缀 `flux-unet:<文件>,flux-clip:t5=<文件>,flux-vae:vae`；controlnet 写 `cn:<名>`）。它是清场保留清单（keep）与复用感知的依据——留空会把常驻模型全卸掉（同流水线连跑每次重载数分钟）。flux 系列 loader 的模型参数默认值即 flowx.json 的 default（如 `flux1-schnell-Q4_K_S.gguf`）。流水线末尾挂 `lease-release` 节点立即交还 FIFO 闸门。
 - `workflow update` 省略的字段会保留原值（CLI 自动合并）。
@@ -99,7 +100,7 @@ Nodes:
         message: "{{ FirstEcho.text }}"
 ```
 
-- `Name`/`Graph`/`Nodes` 必填；`Graph` 必须以 `stateDiagram-v2` 开头且至少一条迁移。
+- `Name`/`Graph`/`Nodes` 必填；`Graph` 必须以 `stateDiagram-v2` 或 `flowchart <方向>` 开头且至少一条迁移。flowchart 可用 `subgraph` 做节点视觉分组（仅展示语义，画布渲染分组框）。
 - `Nodes` 的键与 `Graph` 节点名必须是 ASCII；`name`/`description` 可写中文展示名。
 - `config.nodeRef` 用 `node list --json` 查询到的 `name` 或 `name@version`；生产流水线优先精确版本。
 - `config.params` 的值可为常量、`{{ UpstreamNode.output }}` 或 `{{ Param.key }}`；按节点 `parameters[].source` 推荐接线。未绑定的参数回退到同名 workflow 级 `Param`。
