@@ -26,6 +26,10 @@ curl -s http://127.0.0.1:8080/ | grep -o 'index-[^"]*\.js'
 
 注意事项：
 
+- **重启前先检查有无流水线在跑**：`flowx-studio execution list --json` 中存在
+  status 为 `running`/`pending` 的执行时**不要重启服务**，先等待完成或告知用户。
+- **重启后提醒用户强刷浏览器**（Ctrl+Shift+R）：浏览器可能缓存旧 bundle，
+  普通刷新看不到新前端效果。
 - **不要直接 `go build`**：embed 的是 `internal/server/web/dist`（构建时从 `web/dist`
   拷贝的副本），跳过 `make build` 中的 copy 步骤会嵌入旧前端。
 - **pid 文件可能失效**：若 `server stop` 报 "Server not running" 但进程仍在
