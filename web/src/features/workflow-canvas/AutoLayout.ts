@@ -3,6 +3,14 @@ import elkWorkerUrl from 'elkjs/lib/elk-worker.min.js?url'
 import type { Node, Edge } from '@xyflow/react'
 import type { ParsedGroup } from '@/utils/mermaidParser'
 
+// 起止虚拟节点（[*] 映射的 __start__/__end__）不进 ELK：compound 分组布局下，
+// 根层级的起止节点连向组内节点的跨层级边会打乱 ELK 全局分层
+//（INCLUDE_CHILDREN 对跨层级边的层分配有已知缺陷，[*] 会被夹到中间列）。
+// 改为只对业务节点做 ELK 布局，起止节点布局后手动钉在图的两端；
+// 起止边不带 routePoints，GradientEdge 自动回退贝塞尔曲线。
+const TERMINAL_START = '__start__'
+const TERMINAL_END = '__end__'
+
 const NODE_WIDTH = 220
 const NODE_HEIGHT = 100
 const RANK_SEP = 64
@@ -88,16 +96,11 @@ export async function autoLayout(
 ): Promise<{ nodes: Node[]; edges: Edge[] }> {
   const { direction = 'TB', groups } = options
 
-  const sizes = new Map<string, Size>()
-  const leafOf = (id: string): ElkNode => {
-    const size = nodeSize(nodes.find((n) => n.id === id)!)
-    sizes.set(id, size)
-    return { id, width: size.width, height: size.height }
-  }
+  const isTerminal = (id: string) => id === TERMINAL_START || id === TERMINAL_END
 
   // 有效分组：成员节点必须真实存在；一个节点只归入首个包含它的组，
   // 其余出现位置剔除（防止嵌套/重复分组把同一节点塞进多个 compound）
-  const nodeIds = new Set(nodes.map((n) => n.id))
+  const nodeIds = new Set(nodes.filter((n) => !isTerminal(n.id)).map((n) => n.id))
   const claimed = new Set<string>()
   const validGroups = (groups ?? [])
     .map((g) => ({
@@ -105,6 +108,22 @@ export async function autoLayout(
       nodeIds: g.nodeIds.filter((id) => nodeIds.has(id) && !claimed.has(id) && claimed.add(id)),
     }))
     .filter((g) => g.nodeIds.length > 0)
+
+  // 仅 compound（分组）布局排除起止节点：无分组时扁平分层对 [*] 起止边
+  // 处理正确且行为成熟，保持原样不引入布局漂移
+  const excludeTerminals = validGroups.length > 0
+  const terminalNodes = excludeTerminals ? nodes.filter((n) => isTerminal(n.id)) : []
+  const flowNodes = excludeTerminals ? nodes.filter((n) => !isTerminal(n.id)) : nodes
+  const flowEdges = excludeTerminals
+    ? edges.filter((e) => !isTerminal(e.source) && !isTerminal(e.target))
+    : edges
+
+  const sizes = new Map<string, Size>()
+  const leafOf = (id: string): ElkNode => {
+    const size = nodeSize(flowNodes.find((n) => n.id === id)!)
+    sizes.set(id, size)
+    return { id, width: size.width, height: size.height }
+  }
 
   const rootLayoutOptions: Record<string, string> = {
     'elk.algorithm': 'layered',
@@ -129,7 +148,7 @@ export async function autoLayout(
     id: 'root',
     layoutOptions: rootLayoutOptions,
     children: [],
-    edges: edges.map((edge) => ({
+    edges: flowEdges.map((edge) => ({
       id: edge.id,
       sources: [edge.source],
       targets: [edge.target],
@@ -149,10 +168,10 @@ export async function autoLayout(
         },
         children: g.nodeIds.map(leafOf),
       })),
-      ...nodes.filter((n) => !claimed.has(n.id)).map((n) => leafOf(n.id)),
+      ...flowNodes.filter((n) => !claimed.has(n.id)).map((n) => leafOf(n.id)),
     ]
   } else {
-    graph.children = nodes.map((n) => leafOf(n.id))
+    graph.children = flowNodes.map((n) => leafOf(n.id))
   }
 
   const elk = await getElk()
@@ -173,7 +192,59 @@ export async function autoLayout(
   flatten(layouted.children, 0, 0)
   const layoutedEdgesById = new Map((layouted.edges ?? []).map((edge) => [edge.id, edge]))
 
+  // 起止节点钉位：__start__ 钉在图入口端（LR=最左列 / TB=最上行），
+  // __end__ 钉在出口端，副轴对齐其邻居节点的平均中心，保证 [*] 永远在两端
+  const terminalPositions = new Map<string, { x: number; y: number }>()
+  if (terminalNodes.length > 0 && layoutedNodesById.size > 0) {
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    for (const [, n] of layoutedNodesById) {
+      minX = Math.min(minX, n.x ?? 0)
+      minY = Math.min(minY, n.y ?? 0)
+      maxX = Math.max(maxX, (n.x ?? 0) + (n.width ?? 0))
+      maxY = Math.max(maxY, (n.y ?? 0) + (n.height ?? 0))
+    }
+    const neighborCenter = (id: string): { cx: number; cy: number } => {
+      const neighborIds =
+        id === TERMINAL_START
+          ? edges.filter((e) => e.source === id).map((e) => e.target)
+          : edges.filter((e) => e.target === id).map((e) => e.source)
+      const centers = neighborIds
+        .map((nid) => layoutedNodesById.get(nid))
+        .filter((n): n is ElkNode => !!n)
+        .map((n) => ({ cx: (n.x ?? 0) + (n.width ?? 0) / 2, cy: (n.y ?? 0) + (n.height ?? 0) / 2 }))
+      if (centers.length === 0) return { cx: (minX + maxX) / 2, cy: (minY + maxY) / 2 }
+      return {
+        cx: centers.reduce((s, c) => s + c.cx, 0) / centers.length,
+        cy: centers.reduce((s, c) => s + c.cy, 0) / centers.length,
+      }
+    }
+    for (const t of terminalNodes) {
+      const size = nodeSize(t)
+      const center = neighborCenter(t.id)
+      let position: { x: number; y: number }
+      if (direction === 'LR') {
+        position =
+          t.id === TERMINAL_START
+            ? { x: minX - size.width - RANK_SEP, y: center.cy - size.height / 2 }
+            : { x: maxX + RANK_SEP, y: center.cy - size.height / 2 }
+      } else {
+        position =
+          t.id === TERMINAL_START
+            ? { x: center.cx - size.width / 2, y: minY - size.height - RANK_SEP }
+            : { x: center.cx - size.width / 2, y: maxY + RANK_SEP }
+      }
+      terminalPositions.set(t.id, position)
+    }
+  }
+
   const layoutedNodes = nodes.map((node) => {
+    if (isTerminal(node.id)) {
+      const position = terminalPositions.get(node.id) ?? { x: 0, y: 0 }
+      return { ...node, position: { x: Math.round(position.x), y: Math.round(position.y) } }
+    }
     const layoutedNode = layoutedNodesById.get(node.id)
     return {
       ...node,

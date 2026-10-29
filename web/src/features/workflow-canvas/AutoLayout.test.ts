@@ -14,6 +14,11 @@ const edge = (source: string, target: string): Edge => ({
   target,
 })
 
+// 起止虚拟节点（__start__/__end__）不进 ELK，其连线由 GradientEdge 回退贝塞尔曲线，
+// 断言 routePoints 时需排除起止边
+const isTerminalEdge = (e: Edge) =>
+  e.source === '__start__' || e.source === '__end__' || e.target === '__start__' || e.target === '__end__'
+
 describe('autoLayout primary parent anchoring', () => {
   it('长下游和共享结束节点不会把节点拖离主父节点', async () => {
     const result = await autoLayout(
@@ -92,7 +97,9 @@ describe('autoLayout primary parent anchoring', () => {
 
     const x = (id: string) => result.nodes.find((item) => item.id === id)!.position.x
 
-    expect(result.edges.every((item) => Array.isArray(item.data?.routePoints))).toBe(true)
+    expect(
+      result.edges.filter((item) => !isTerminalEdge(item)).every((item) => Array.isArray(item.data?.routePoints)),
+    ).toBe(true)
     expect(Math.abs(x('SaveKps') - x('FaceAnalyze'))).toBeLessThan(140)
     expect(Math.abs(x('EncFix') - x('LoadCkpt'))).toBeLessThan(180)
     expect(Math.abs(x('EmptyLatent') - x('Ensure'))).toBeLessThan(180)
@@ -136,7 +143,9 @@ describe('autoLayout subgraph groups', () => {
         ],
       })
 
-      expect(result.edges.every((item) => Array.isArray(item.data?.routePoints))).toBe(true)
+      expect(
+        result.edges.filter((item) => !isTerminalEdge(item)).every((item) => Array.isArray(item.data?.routePoints)),
+      ).toBe(true)
 
       const box = (ids: string[]) => {
         let minX = Infinity
@@ -171,5 +180,72 @@ describe('autoLayout subgraph groups', () => {
       },
     )
     expect(result.nodes.map((n) => n.id).sort()).toEqual(['A1', 'A2', 'B1'])
+  })
+
+  it('分组布局下起止节点钉在图的两端（跨层级边不打乱全局分层）', async () => {
+    // 回归场景：__start__/__end__ 不属于任何分组，其连向组内节点的跨层级边
+    // 曾触发 ELK INCLUDE_CHILDREN 分层缺陷，导致 [*] 被夹到中间列
+    const nodes = [
+      node('__start__'),
+      node('Ensure'),
+      node('Monitor'),
+      node('Release'),
+      node('LoadImage'),
+      node('OpenPose'),
+      node('LoadCkpt'),
+      node('LoadCN'),
+      node('ApplyCN'),
+      node('KSampler'),
+      node('SaveImage'),
+      node('__end__'),
+    ]
+    const edges = [
+      edge('__start__', 'Ensure'),
+      edge('Ensure', 'LoadImage'),
+      edge('Ensure', 'LoadCkpt'),
+      edge('Ensure', 'LoadCN'),
+      edge('Ensure', 'Monitor'),
+      edge('LoadImage', 'OpenPose'),
+      edge('OpenPose', 'ApplyCN'),
+      edge('LoadCN', 'ApplyCN'),
+      edge('ApplyCN', 'KSampler'),
+      edge('LoadCkpt', 'KSampler'),
+      edge('KSampler', 'SaveImage'),
+      edge('SaveImage', 'Release'),
+      edge('Release', '__end__'),
+    ]
+    const groups = [
+      { id: 'gSys', title: '系统', nodeIds: ['Ensure', 'Monitor', 'Release'] },
+      { id: 'gInput', title: '输入', nodeIds: ['LoadImage', 'OpenPose'] },
+      { id: 'gModel', title: '模型', nodeIds: ['LoadCkpt', 'LoadCN'] },
+      { id: 'gGen', title: '生成', nodeIds: ['ApplyCN', 'KSampler'] },
+    ]
+
+    for (const direction of ['TB', 'LR'] as const) {
+      const result = await autoLayout(nodes, edges, { direction, groups })
+      const pos = (id: string) => result.nodes.find((item) => item.id === id)!.position
+      const start = pos('__start__')
+      const end = pos('__end__')
+      const rest = result.nodes.filter((item) => item.id !== '__start__' && item.id !== '__end__')
+
+      for (const item of rest) {
+        if (direction === 'LR') {
+          expect(start.x).toBeLessThan(item.position.x)
+          expect(end.x).toBeGreaterThan(item.position.x)
+        } else {
+          expect(start.y).toBeLessThan(item.position.y)
+          expect(end.y).toBeGreaterThan(item.position.y)
+        }
+      }
+
+      // 业务节点的全局分层不受起止节点排除影响：入口 Ensure 仍是第一层
+      if (direction === 'LR') {
+        expect(pos('Ensure').x).toBeLessThan(pos('LoadImage').x)
+        expect(pos('LoadImage').x).toBeLessThan(pos('OpenPose').x)
+      } else {
+        expect(pos('Ensure').y).toBeLessThan(pos('LoadImage').y)
+        expect(pos('LoadImage').y).toBeLessThan(pos('OpenPose').y)
+      }
+    }
   })
 })

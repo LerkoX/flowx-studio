@@ -1,8 +1,6 @@
 import { memo } from 'react'
 import { type EdgeProps, getBezierPath, EdgeLabelRenderer } from '@xyflow/react'
 import { Repeat } from 'lucide-react'
-import { useIsMobile } from '@/hooks/useMediaQuery'
-import { useCanvasOverview } from '@/features/workflow-canvas/useCanvasOverview'
 
 interface RoutePoint {
   x: number
@@ -52,7 +50,7 @@ function routePath(points: RoutePoint[]): [string, number, number] {
  * - 源节点运行中：渐变高亮 + 加速流动 + 霓虹呼吸光晕
  * - 目标节点失败：红色实线
  * - 两端节点均已运行成功：绿色实线、无流动效果（表示流已走过）
- * - 未执行：低透明度灰色虚线，退到背景层
+ * - 未执行：灰色实线，退到背景层
  * - 携带条件标签时（loop 回环等）在线条中点渲染琥珀色胶囊
  */
 const GradientEdge = memo(({
@@ -65,10 +63,6 @@ const GradientEdge = memo(({
   targetPosition,
   data,
 }: EdgeProps) => {
-  const isMobile = useIsMobile()
-  // 低缩放时连线改用屏幕固定宽度；与节点概览使用同一套迟滞阈值
-  const overviewMode = useCanvasOverview(isMobile)
-
   const edgeData = (data as Record<string, unknown>) ?? {}
   const elkRoutePoints = Array.isArray(edgeData.routePoints)
     ? edgeData.routePoints.filter(isRoutePoint)
@@ -107,22 +101,22 @@ const GradientEdge = memo(({
       ? '#a855f7'
       : isTraversed
         ? 'rgba(52,211,153,0.8)'
-        : 'rgba(255,255,255,0.42)'
+        : 'rgba(255,255,255,0.55)'
 
   const strokeWidth = isFailed
-    ? 4
+    ? 5
     : isAnimated
-      ? 4.5
+      ? 5.5
       : isTraversed
-        ? 3.5
-        : 3
+        ? 4.5
+        : 4
   const pathOpacity = isFailed
     ? 0.95
     : isAnimated
       ? 1
       : isTraversed
         ? 0.9
-        : 0.36
+        : 0.55
 
   return (
     <>
@@ -151,17 +145,17 @@ const GradientEdge = memo(({
           className="edge-neon-halo"
           d={edgePath}
           stroke={`url(#gradient-${id})`}
-          strokeWidth={10}
+          strokeWidth={12}
           fill="none"
           strokeLinecap="round"
           strokeLinejoin="round"
-          vectorEffect={overviewMode ? 'non-scaling-stroke' : 'none'}
+          vectorEffect="non-scaling-stroke"
           pointerEvents="none"
         />
       )}
 
-      {/* 连线：dasharray 周期均为 16，配合 edgeFlow 关键帧沿路径方向流动；
-          已流过（两端均成功）为实线无动画，未执行为低透明度静态虚线 */}
+      {/* 连线：运行中 dasharray 周期为 16，配合 edgeFlow 关键帧沿路径方向流动；
+          已流过（两端均成功）、失败、未执行均为实线无动画 */}
       <path
         id={id}
         className="react-flow__edge-path"
@@ -171,7 +165,7 @@ const GradientEdge = memo(({
         fill="none"
         strokeLinecap="round"
         strokeLinejoin="round"
-        vectorEffect={overviewMode ? 'non-scaling-stroke' : 'none'}
+        vectorEffect="non-scaling-stroke"
         markerEnd={`url(#arrow-${id})`}
         style={{
           filter: isAnimated
@@ -179,7 +173,7 @@ const GradientEdge = memo(({
             : isFailed
               ? 'drop-shadow(0 0 4px rgba(251,113,133,0.35))'
               : 'none',
-          strokeDasharray: isAnimated ? '10 6' : isFailed || isTraversed ? 'none' : '3 13',
+          strokeDasharray: isAnimated ? '10 6' : 'none',
           animation: isAnimated ? 'edgeFlow 0.35s linear infinite' : 'none',
           opacity: pathOpacity,
         }}

@@ -374,15 +374,17 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
             <div className="flex items-center gap-1.5 min-w-0">
               <div
                 className={`text-white/90 font-semibold ${isMobile ? 'text-sm' : 'text-base'} ${
-                  overviewMode ? 'min-w-0 max-w-full whitespace-nowrap overflow-visible' : 'truncate'
+                  overviewMode ? 'min-w-0 max-w-full break-words line-clamp-2' : 'truncate'
                 }`}
                 style={
                   overviewTitleScale > 1
                     ? {
-                        width: '100%',
-                        maxWidth: '100%',
+                        // 宽度补偿：布局宽度除以放大倍数，scale 后视觉宽度恰好
+                        // 等于节点内容区，放大不横向溢出；长名在框内折行（最多两行）
+                        width: `${100 / overviewTitleScale}%`,
+                        maxWidth: `${100 / overviewTitleScale}%`,
                         transform: `scale(${overviewTitleScale})`,
-                        transformOrigin: 'left center',
+                        transformOrigin: 'left top',
                         textShadow: '0 1px 6px rgba(0, 0, 0, 0.85)',
                       }
                     : undefined

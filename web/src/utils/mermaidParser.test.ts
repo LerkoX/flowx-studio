@@ -258,6 +258,22 @@ Nodes:
     expect(nodes.length).toBeGreaterThan(0)
   })
 
+  it('supports inline node labels while preserving node IDs', async () => {
+    const y = `
+Name: demo
+Graph: |
+  flowchart LR
+    KSampler[KSampler Inpaint] --> VAEDecode[VAE 解码]
+Nodes:
+  KSampler: {executor: local}
+  VAEDecode: {executor: local}
+`
+    const { nodes, edges } = await parseWorkflowGraph(y)
+    expect(nodes.find((n) => n.id === 'KSampler')?.label).toBe('KSampler Inpaint')
+    expect(nodes.find((n) => n.id === 'VAEDecode')?.label).toBe('VAE 解码')
+    expect(edges).toContainEqual({ source: 'KSampler', target: 'VAEDecode' })
+  })
+
   it('parses conditional edge labels from pipe syntax', async () => {
     const y = `
 Name: demo
