@@ -63,7 +63,10 @@ const (
 	mediaStoreDefaultTTL         = 72 * time.Hour
 	mediaStoreDefaultMaxBytes    = 5 << 30 // 5GB LRU
 	mediaStoreDefaultMinInterval = 500 * time.Millisecond
-	mediaStoreFetchTimeout       = 5 * time.Second
+	// 物化拉取超时：cpolar 隧道吞吐 ~120KB/s，全尺寸原图（3-4MB）需 ~30s，
+	// 5s 会静默失败导致对比节点原图/结果图都不显示（exec 1024）；放宽到 120s
+	// 只是上限，局域网直连仍是毫秒级完成。
+	mediaStoreFetchTimeout       = 120 * time.Second
 	mediaStoreMaxBytes           = 16 << 20 // 单帧/产物上限 16MB
 	mediaStoreManifest           = "source.json"
 )
