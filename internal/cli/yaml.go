@@ -226,7 +226,7 @@ func newYAMLGetCmd() *cobra.Command {
 // 将锚点的每条出边 A --> X 改写为 A --> N 与 N --> X（label 保留在 N --> X 上），
 // 锚点无出边时追加 A --> N；不带 --after 时仅加节点（Graph 无边，提示用 add-edge）
 func newYAMLAddNodeCmd() *cobra.Command {
-	var id, ref, name, after string
+	var id, ref, name, after, executor string
 	var params []string
 	cmd := &cobra.Command{
 		Use:   "add-node <file>",
@@ -256,6 +256,9 @@ func newYAMLAddNodeCmd() *cobra.Command {
 				node["name"] = name
 			}
 			cfg := map[string]interface{}{"nodeRef": ref}
+			if executor != "" {
+				cfg["executor"] = executor
+			}
 			if len(params) > 0 {
 				pm := map[string]interface{}{}
 				for _, kv := range params {
@@ -312,6 +315,7 @@ func newYAMLAddNodeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&id, "id", "", "new node ID, ASCII only (required)")
 	cmd.Flags().StringVar(&ref, "ref", "", "nodeRef to reference, e.g. echo or echo@1.1.0 (required)")
 	cmd.Flags().StringVar(&name, "name", "", "display name (may be non-ASCII)")
+	cmd.Flags().StringVar(&executor, "executor", "", "executor selection for the new node, e.g. local / docker / <instance-ref>")
 	cmd.Flags().StringArrayVar(&params, "param", nil, "node param binding, key=value, repeatable; values may be constants or {{ NodeId.field }} / {{ Param.key }} templates")
 	cmd.Flags().StringVar(&after, "after", "", "anchor node ID: rewire its outgoing edges through the new node (A --> X becomes A --> N --> X)")
 	return cmd
