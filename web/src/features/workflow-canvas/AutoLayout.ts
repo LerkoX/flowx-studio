@@ -242,8 +242,22 @@ export async function autoLayout(
 
   const layoutedNodes = nodes.map((node) => {
     if (isTerminal(node.id)) {
-      const position = terminalPositions.get(node.id) ?? { x: 0, y: 0 }
-      return { ...node, position: { x: Math.round(position.x), y: Math.round(position.y) } }
+      // 分组布局：起止节点被排除在 ELK 之外，用钉位坐标（钉在两端）
+      const pinned = terminalPositions.get(node.id)
+      if (pinned) {
+        return { ...node, position: { x: Math.round(pinned.x), y: Math.round(pinned.y) } }
+      }
+      // 无分组：起止节点参与了 ELK 布局，必须取 ELK 算出的坐标。
+      // 曾一律回退 {0,0}，导致画布上「开始」与「结束」叠在原点重叠
+      //（terminalPositions 在无分组时是空 Map，ELK 结果被丢弃）
+      const laidTerminal = layoutedNodesById.get(node.id)
+      return {
+        ...node,
+        position: {
+          x: Math.round(laidTerminal?.x ?? 0),
+          y: Math.round(laidTerminal?.y ?? 0),
+        },
+      }
     }
     const layoutedNode = layoutedNodesById.get(node.id)
     return {

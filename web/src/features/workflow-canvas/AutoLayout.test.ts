@@ -106,6 +106,37 @@ describe('autoLayout primary parent anchoring', () => {
   })
 })
 
+describe('autoLayout 无分组的起止节点', () => {
+  it('起止节点不重叠：必须采用 ELK 算出的坐标', async () => {
+    // 回归场景：无 subgraph 时 terminalPositions 为空 Map，起止节点曾一律
+    // 回退 {x:0,y:0} 导致画布上「开始」与「结束」叠在原点（ELK 的坐标被丢弃）
+    const nodes = ['__start__', 'A', 'B', 'C', '__end__'].map((id) => node(id))
+    const edges = [
+      edge('__start__', 'A'),
+      edge('A', 'B'),
+      edge('B', 'C'),
+      edge('C', '__end__'),
+    ]
+    for (const direction of ['TB', 'LR'] as const) {
+      const result = await autoLayout(nodes, edges, { direction })
+      const pos = (id: string) => result.nodes.find((item) => item.id === id)!.position
+      const start = pos('__start__')
+      const end = pos('__end__')
+      expect(start).not.toEqual(end)
+      // 起点在业务节点之前、终点在之后
+      for (const id of ['A', 'B', 'C']) {
+        if (direction === 'LR') {
+          expect(start.x).toBeLessThan(pos(id).x)
+          expect(end.x).toBeGreaterThan(pos(id).x)
+        } else {
+          expect(start.y).toBeLessThan(pos(id).y)
+          expect(end.y).toBeGreaterThan(pos(id).y)
+        }
+      }
+    }
+  })
+})
+
 describe('autoLayout subgraph groups', () => {
   it('分组节点经 compound 布局后各组包围盒互不重叠', async () => {
     // 两组各自成链，跨组边交错连接：扁平布局下两组成员会在同层交错、
