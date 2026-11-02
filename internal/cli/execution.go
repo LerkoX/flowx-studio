@@ -1,13 +1,16 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
 // executionJSON 执行记录（对应 model.Execution）
@@ -313,23 +316,36 @@ func newExecutionContinueCmd() *cobra.Command {
 				body["run"] = false
 			}
 
-			// 续跑计划可见性：仅 SUCCESS 节点跳过，FAILED/CANCELLED/未运行节点
-			// 会真正重跑（flowx v0.1.9 起）；打印意图让用户知道会发生什么
+			// 续跑计划可见性：SUCCESS 跳过，FAILED/CANCELLED 重跑，快照里有但
+			// 尚未产生执行记录的节点为**新增**（之前新增被误并入"重跑 0 个"）。
+			// 打印意图让用户知道会发生什么。
 			if !noRun {
 				if nodesData, err := do(cmd.Context(), http.MethodGet,
 					"/executions/"+strconv.FormatInt(id, 10)+"/nodes", nil, nil); err == nil {
 					var nodes []executionNodeJSON
 					if json.Unmarshal(nodesData, &nodes) == nil {
 						skip, rerun := 0, []string{}
+						run := map[string]bool{}
 						for _, n := range nodes {
+							run[n.NodeID] = true
 							if n.Status == "success" {
 								skip++
 							} else {
 								rerun = append(rerun, fmt.Sprintf("%s(%s)", n.NodeID, n.Status))
 							}
 						}
-						fmt.Printf("续跑计划：跳过 %d 个已成功节点，重跑 %d 个失败/未完成节点 %v\n",
-							skip, len(rerun), rerun)
+						newNodes := snapshotNodeIDs(cmd.Context(), id, run)
+						switch {
+						case len(newNodes) > 0 && len(rerun) > 0:
+							fmt.Printf("续跑计划：跳过 %d 个已成功节点，重跑 %d 个失败/未完成节点 %v，新增执行 %d 个节点 %v\n",
+								skip, len(rerun), rerun, len(newNodes), newNodes)
+						case len(newNodes) > 0:
+							fmt.Printf("续跑计划：跳过 %d 个已成功节点，新增执行 %d 个节点 %v\n",
+								skip, len(newNodes), newNodes)
+						default:
+							fmt.Printf("续跑计划：跳过 %d 个已成功节点，重跑 %d 个失败/未完成节点 %v\n",
+								skip, len(rerun), rerun)
+						}
 					}
 				}
 			}
@@ -452,4 +468,36 @@ func newExecutionCancelCmd() *cobra.Command {
 	}
 	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (required)")
 	return cmd
+}
+
+// snapshotNodeIDs 从执行快照 YAML 里解析节点 ID 集合，返回「快照里有、
+// 但尚无执行记录」的新增节点（run 为已产生执行记录的节点集合）。
+// 快照拿不到（老执行/接口失败）时返回空切片，调用方回退到两分类输出。
+func snapshotNodeIDs(ctx context.Context, execID int64, run map[string]bool) []string {
+	data, err := do(ctx, http.MethodGet,
+		"/executions/"+strconv.FormatInt(execID, 10)+"/yaml", nil, nil)
+	if err != nil {
+		return nil
+	}
+	var resp struct {
+		YAML        string `json:"yaml"`
+		HasSnapshot bool   `json:"hasSnapshot"`
+	}
+	if json.Unmarshal(data, &resp) != nil || !resp.HasSnapshot {
+		return nil
+	}
+	var doc struct {
+		Nodes map[string]json.RawMessage `yaml:"Nodes"`
+	}
+	if yaml.Unmarshal([]byte(resp.YAML), &doc) != nil || len(doc.Nodes) == 0 {
+		return nil
+	}
+	var out []string
+	for nid := range doc.Nodes {
+		if !run[nid] {
+			out = append(out, nid)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
