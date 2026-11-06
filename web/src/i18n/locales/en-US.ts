@@ -185,6 +185,7 @@ export default {
     allLanguages: 'All languages',
     clearFilters: 'Clear filters',
     tagFilter: 'Filter by tags',
+    tagSearchPlaceholder: 'Search tags…',
     noMatchingNodes: 'No matching nodes',
     emptyHint: 'No nodes yet. Click the button in the top right to add.',
     totalCount: '{{count}} nodes',

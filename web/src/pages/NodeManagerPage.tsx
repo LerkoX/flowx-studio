@@ -51,6 +51,7 @@ export default function NodeManagerPage() {
   const detailRequestId = useRef(0)
   const [showTestPanel, setShowTestPanel] = useState(false)
   const [tagsExpanded, setTagsExpanded] = useState(false)
+  const [tagSearch, setTagSearch] = useState('')
 
   const filteredNodes = getFilteredNodes()
   // 同名节点的不同版本合并为一个分组（一张卡片），组内保持原始顺序，排序由 NodeCard 处理
@@ -67,6 +68,11 @@ export default function NodeManagerPage() {
   }
   const allTags = getAllTags()
   const allLanguages = getAllLanguages()
+  // 展开时按搜索词过滤标签（本地过滤）；收起时仅展示已选标签
+  const tagQuery = tagSearch.trim().toLowerCase()
+  const visibleTags = tagsExpanded
+    ? (tagQuery ? allTags.filter((tag) => tag.toLowerCase().includes(tagQuery)) : allTags)
+    : selectedTags
 
   const handleAddNode = async (data: { type: 'git' | 'folder'; url: string }) => {
     setIsAdding(true)
@@ -276,9 +282,24 @@ export default function NodeManagerPage() {
               )}
               {tagsExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
             </button>
+            {tagsExpanded && (
+              <div className="relative mt-2 max-w-xs">
+                <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-white/30" />
+                <input
+                  type="text"
+                  value={tagSearch}
+                  onChange={(e) => setTagSearch(e.target.value)}
+                  placeholder={t('node.tagSearchPlaceholder')}
+                  className="w-full pl-7 pr-3 py-1.5 rounded-lg bg-white/5 border border-white/10
+                           text-xs text-white/80 placeholder-white/30 outline-none
+                           focus:border-indigo-500/40"
+                />
+              </div>
+            )}
             {(tagsExpanded || selectedTags.length > 0) && (
-              <div className="flex items-center gap-2 mt-2 flex-wrap">
-                {(tagsExpanded ? allTags : selectedTags).map((tag) => (
+              /* 标签可能多达上百个：容器限高 + 内部滚动，避免头部撑破视口把列表推出屏幕 */
+              <div className="flex items-center gap-2 mt-2 flex-wrap max-h-40 overflow-y-auto pr-1">
+                {visibleTags.map((tag) => (
                   <button
                     key={tag}
                     onClick={() => toggleTag(tag)}
@@ -297,8 +318,8 @@ export default function NodeManagerPage() {
         )}
       </div>
 
-      {/* 节点列表 */}
-      <div className="flex-1 overflow-y-auto p-6">
+      {/* 节点列表（min-h-0 保证 flex 子项可收缩，内部滚动生效） */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-6">
         {filteredNodes.length === 0 ? (
           <div className="h-full flex items-center justify-center">
             <div className="text-center">

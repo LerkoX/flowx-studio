@@ -185,6 +185,7 @@ export default {
     allLanguages: '所有语言',
     clearFilters: '清除筛选',
     tagFilter: '标签筛选',
+    tagSearchPlaceholder: '搜索标签…',
     noMatchingNodes: '没有符合条件的节点',
     emptyHint: '暂无节点，点击右上角添加',
     totalCount: '共 {{count}} 个节点',
