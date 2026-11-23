@@ -80,6 +80,13 @@ function routePoints(edge: ElkExtendedEdge): ElkPoint[] | undefined {
   return [section.startPoint, ...(section.bendPoints ?? []), section.endPoint]
 }
 
+export interface AutoLayoutOptions {
+  direction?: 'TB' | 'LR'
+  groups?: ParsedGroup[]
+  /** 覆盖节点尺寸（列表页缩略图用收缩态小尺寸，与画布实测展开尺寸不同） */
+  nodeSizeOverride?: Size
+}
+
 /**
  * 使用 ELK Layered 做全局图布局：节点分层、交叉优化、节点坐标和正交连线路由
  * 在同一次布局中完成，比「dagre 摆节点 + React Flow 各自画贝塞尔线」更接近
@@ -92,9 +99,11 @@ function routePoints(edge: ElkExtendedEdge): ElkPoint[] | undefined {
 export async function autoLayout(
   nodes: Node[],
   edges: Edge[],
-  options: { direction?: 'TB' | 'LR'; groups?: ParsedGroup[] } = {}
+  options: AutoLayoutOptions = {}
 ): Promise<{ nodes: Node[]; edges: Edge[] }> {
-  const { direction = 'TB', groups } = options
+  const { direction = 'TB', groups, nodeSizeOverride } = options
+  const effectiveNodeSize = (node: Node): Size =>
+    nodeSizeOverride ?? nodeSize(node)
 
   const isTerminal = (id: string) => id === TERMINAL_START || id === TERMINAL_END
 
@@ -120,7 +129,7 @@ export async function autoLayout(
 
   const sizes = new Map<string, Size>()
   const leafOf = (id: string): ElkNode => {
-    const size = nodeSize(flowNodes.find((n) => n.id === id)!)
+    const size = effectiveNodeSize(flowNodes.find((n) => n.id === id)!)
     sizes.set(id, size)
     return { id, width: size.width, height: size.height }
   }
@@ -222,7 +231,7 @@ export async function autoLayout(
       }
     }
     for (const t of terminalNodes) {
-      const size = nodeSize(t)
+      const size = effectiveNodeSize(t)
       const center = neighborCenter(t.id)
       let position: { x: number; y: number }
       if (direction === 'LR') {
