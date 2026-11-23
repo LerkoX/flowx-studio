@@ -366,8 +366,9 @@ export default function WorkflowListPage() {
         key={wf.id}
         to={`/canvas/${wf.id}`}
         onClick={() => setCurrentWorkflow(wf)}
-        className="glass-panel p-4 rounded-xl flex flex-col gap-3
-                   hover:bg-white/5 hover:border-white/15 transition-colors group"
+        className={`glass-panel p-4 rounded-xl flex flex-col gap-3
+                   hover:bg-white/5 hover:border-white/15 transition-colors group
+                   ${wf.pinned ? '!border-amber-400/30 bg-amber-400/[0.04] hover:!border-amber-400/45 hover:!bg-amber-400/[0.07]' : ''}`}
       >
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
@@ -533,9 +534,9 @@ export default function WorkflowListPage() {
           </div>
         ) : (
           <div className="space-y-4">
-            {/* 置顶区（可整组折叠，跨会话记忆） */}
+            {/* 置顶区（可整组折叠，跨会话记忆）；整体用琥珀色边框容器与普通区分隔 */}
             {pinnedWorkflows.length > 0 && (
-              <div className="space-y-3">
+              <div className="rounded-2xl border border-amber-400/25 bg-amber-400/[0.03] p-3 space-y-3">
                 <button
                   onClick={() => setPinnedCollapsed((v) => !v)}
                   className="flex items-center gap-1.5 text-xs text-amber-300/80
