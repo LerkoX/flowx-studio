@@ -407,6 +407,28 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                 {nodeData.id}
               </span>
             </div>
+            {/* 概览模式（缩小画布）下额外显示一行「实例 ID · 节点包类型」：
+                与标题同一套反向放大样式，缩小时仍可读（用户要求节点类型 label 常显） */}
+            {overviewMode && (
+              <div
+                className={`text-white/50 font-mono mt-0.5 break-words line-clamp-2
+                            ${isMobile ? 'text-[11px]' : 'text-[13px]'}`}
+                style={
+                  overviewTitleScale > 1
+                    ? {
+                        width: `${100 / overviewTitleScale}%`,
+                        maxWidth: `${100 / overviewTitleScale}%`,
+                        transform: `scale(${overviewTitleScale})`,
+                        transformOrigin: 'left top',
+                        textShadow: '0 1px 6px rgba(0, 0, 0, 0.85)',
+                      }
+                    : undefined
+                }
+              >
+                {nodeData.id}
+                {nodeData.nodeRef ? ` · ${nodeData.nodeRef}` : ''}
+              </div>
+            )}
             {description && (
               <div
                 className={`text-white/40 truncate mt-0.5 ${overviewMode ? 'invisible' : ''}
