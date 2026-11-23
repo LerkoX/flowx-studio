@@ -14,11 +14,11 @@ import { cn } from '@/utils/cn'
  */
 
 // 缩略图节点尺寸（收缩态卡片）与分组框内边距
-const NODE_W = 148
-const NODE_H = 40
-const GROUP_PAD_SIDE = 14
-const GROUP_PAD_TOP = 22
-const THUMB_PAD = 12
+const NODE_W = 210
+const NODE_H = 60
+const GROUP_PAD_SIDE = 16
+const GROUP_PAD_TOP = 30
+const THUMB_PAD = 14
 
 const TERMINAL_START = '__start__'
 const TERMINAL_END = '__end__'
@@ -195,6 +195,12 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
   const [visible, setVisible] = useState(false)
   const [graph, setGraph] = useState<ThumbGraph | null | undefined>(undefined)
 
+  // 交互式视口：单指拖动平移、双指捏合缩放（viewBox 变换，SVG 内所有元素随动）。
+  // 初始 viewBox 为整图；一旦用户交互过就脱离「整图适配」状态。
+  const [view, setView] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
+  const pointersRef = useRef(new Map<number, { x: number; y: number }>())
+  const pinchRef = useRef<{ dist: number; cx: number; cy: number } | null>(null)
+
   // 进入视口前不解析（50 条列表首屏不会一次性解析全部 YAML）
   useEffect(() => {
     const el = containerRef.current
@@ -219,12 +225,102 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
     if (!visible) return
     let cancelled = false
     void getThumb(yamlConfig).then((g) => {
-      if (!cancelled) setGraph(g)
+      if (cancelled) return
+      setGraph(g)
+      if (g) {
+        const [x, y, w, h] = g.viewBox.split(' ').map(Number)
+        setView({ x, y, w, h })
+      }
     })
     return () => {
       cancelled = true
     }
   }, [visible, yamlConfig])
+
+  // 屏幕坐标 → SVG 用户坐标（考虑 viewBox 与容器实际尺寸的映射）
+  const toSvgPoint = (clientX: number, clientY: number) => {
+    const el = containerRef.current
+    if (!el || !view) return { x: 0, y: 0 }
+    const rect = el.getBoundingClientRect()
+    // preserveAspectRatio="xMidYMid meet"：取较小缩放，内容居中，需扣除留白
+    const scale = Math.min(rect.width / view.w, rect.height / view.h)
+    const offsetX = (rect.width - view.w * scale) / 2
+    const offsetY = (rect.height - view.h * scale) / 2
+    return {
+      x: view.x + (clientX - rect.left - offsetX) / scale,
+      y: view.y + (clientY - rect.top - offsetY) / scale,
+    }
+  }
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    ;(e.target as Element).setPointerCapture?.(e.pointerId)
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    if (pointersRef.current.size === 2 && view) {
+      const [a, b] = [...pointersRef.current.values()]
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+      const svgMid = toSvgPoint(mid.x, mid.y)
+      pinchRef.current = {
+        dist: Math.hypot(a.x - b.x, a.y - b.y),
+        cx: svgMid.x,
+        cy: svgMid.y,
+      }
+    }
+  }
+
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (!pointersRef.current.has(e.pointerId) || !view) return
+    e.preventDefault()
+    e.stopPropagation()
+    const prev = pointersRef.current.get(e.pointerId)!
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+
+    if (pointersRef.current.size === 1) {
+      // 单指平移：按 SVG 坐标系换算位移
+      const el = containerRef.current
+      if (!el) return
+      const rect = el.getBoundingClientRect()
+      const scale = Math.min(rect.width / view.w, rect.height / view.h)
+      setView({ ...view, x: view.x - (e.clientX - prev.x) / scale, y: view.y - (e.clientY - prev.y) / scale })
+      return
+    }
+
+    if (pointersRef.current.size === 2 && pinchRef.current) {
+      // 双指捏合：以初始中点为锚缩放
+      const [a, b] = [...pointersRef.current.values()]
+      const dist = Math.hypot(a.x - b.x, a.y - b.y)
+      const { dist: dist0, cx, cy } = pinchRef.current
+      if (dist0 <= 0) return
+      const factor = dist0 / dist
+      const minW = 120 // 放大上限（viewBox 越小放得越大）
+      const maxW = graph ? Number(graph.viewBox.split(' ')[2]) * 3 : Infinity // 缩小上限
+      const newW = Math.min(maxW, Math.max(minW, view.w * factor))
+      const newH = newW * (view.h / view.w)
+      setView({
+        x: cx - ((cx - view.x) / view.w) * newW,
+        y: cy - ((cy - view.y) / view.h) * newH,
+        w: newW,
+        h: newH,
+      })
+    }
+  }
+
+  const onPointerUp = (e: React.PointerEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    pointersRef.current.delete(e.pointerId)
+    if (pointersRef.current.size < 2) pinchRef.current = null
+  }
+
+  // 双击复位到整图
+  const onDoubleClick = (e: React.MouseEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (!graph) return
+    const [x, y, w, h] = graph.viewBox.split(' ').map(Number)
+    setView({ x, y, w, h })
+  }
 
   return (
     <div
@@ -242,9 +338,15 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
         </div>
       ) : (
         <svg
-          viewBox={graph.viewBox}
+          viewBox={view ? `${view.x} ${view.y} ${view.w} ${view.h}` : graph.viewBox}
           preserveAspectRatio="xMidYMid meet"
           className="w-full h-full"
+          style={{ touchAction: 'none', cursor: 'grab' }}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
+          onDoubleClick={onDoubleClick}
           aria-hidden="true"
         >
           <defs>
@@ -296,9 +398,9 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
                 vectorEffect="non-scaling-stroke"
               />
               <text
-                x={g.x + 12}
-                y={g.y + GROUP_PAD_TOP / 2 + 4}
-                fontSize={11}
+                x={g.x + 14}
+                y={g.y + GROUP_PAD_TOP / 2 + 6}
+                fontSize={16}
                 fill={`rgba(${g.color}, 0.9)`}
               >
                 {g.title}
@@ -342,17 +444,17 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
                   y={n.y}
                   width={NODE_W}
                   height={NODE_H}
-                  rx={12}
+                  rx={16}
                   fill="var(--node-surface)"
                   stroke="rgba(255,255,255,0.12)"
                   strokeWidth={1.5}
                   vectorEffect="non-scaling-stroke"
                 />
-                <circle cx={n.x + 14} cy={n.y + NODE_H / 2} r={3.5} fill="#94a3b8" />
+                <circle cx={n.x + 20} cy={n.y + NODE_H / 2} r={5} fill="#94a3b8" />
                 <text
-                  x={n.x + 24}
-                  y={n.y + NODE_H / 2 + 4.5}
-                  fontSize={12}
+                  x={n.x + 34}
+                  y={n.y + NODE_H / 2 + 6}
+                  fontSize={17}
                   fill="rgba(255,255,255,0.85)"
                 >
                   {n.label}
