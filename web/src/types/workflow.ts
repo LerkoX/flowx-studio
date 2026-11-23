@@ -55,6 +55,10 @@ export interface Workflow {
   revision?: string
   /** 仅列表接口返回；无执行记录时缺省 */
   stats?: WorkflowStats
+  /** 置顶标记：true 时排在列表最前 */
+  pinned?: boolean
+  /** 置顶时间（同置顶内按此倒序） */
+  pinnedAt?: string
 }
 
 /** 展开结果里的一条执行器实例（Executors 表条目） */

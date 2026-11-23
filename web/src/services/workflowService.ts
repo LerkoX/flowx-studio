@@ -81,6 +81,19 @@ export async function deleteWorkflow(
 }
 
 /**
+ * 置顶/取消置顶工作流
+ * POST /api/v1/workflows/:id/pin
+ * 独立接口而非 updateWorkflow：置顶不是内容变更，不应触发 yamlConfig 乐观锁。
+ */
+export async function pinWorkflow(
+  workflowId: string,
+  pinned: boolean
+): Promise<ApiResponse<{ id: number; pinned: boolean; pinnedAt?: string }>> {
+  const response = await apiClient.post(`/api/v1/workflows/${workflowId}/pin`, { pinned })
+  return response.data
+}
+
+/**
  * 执行工作流
  * POST /api/v1/workflows/:id/run
  */

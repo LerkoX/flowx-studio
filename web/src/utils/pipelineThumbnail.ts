@@ -34,13 +34,14 @@ export interface ThumbnailGraph {
   height: number
 }
 
-// 与画布节点卡片默认占位保持一致的视觉比例
-const NODE_W = 220
-const NODE_H = 100
+// 与画布「收缩态节点」保持一致的视觉比例：
+// 收缩后节点卡片只有标题行（图标点 + 名称 + 状态徽标），无内嵌 UI。
+const NODE_W = 148
+const NODE_H = 40
 const GAP_X = 56
-const GAP_Y = 24
-const PAD = 24
-const MAX_LABEL = 9
+const GAP_Y = 16
+const PAD = 20
+const MAX_LABEL = 10
 
 /** 起止伪状态 [*]，缩略图不画 */
 const TERMINAL = '[*]'

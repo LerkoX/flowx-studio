@@ -1,9 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { AnimatePresence, motion } from 'framer-motion'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { motion } from 'framer-motion'
 import { Link } from 'react-router-dom'
-import { Activity, CheckCircle2, FileText, Search, Trash2, X, XCircle } from 'lucide-react'
+import {
+  Activity,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Pin,
+  PinOff,
+  Search,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { getWorkflows, deleteWorkflow } from '@/services/workflowService'
+import { getWorkflows, deleteWorkflow, pinWorkflow } from '@/services/workflowService'
 import { getNodes } from '@/services/nodeService'
 import Select from '@/components/Select'
 import { useEventStream } from '@/services/eventService'
@@ -15,6 +26,9 @@ import type { Workflow, WorkflowStats } from '@/types/workflow'
 
 // 列表分页大小：滚动到底时按 50 条一页懒加载
 const PAGE_SIZE = 50
+
+/** 置顶区折叠状态跨会话记忆（用户明确偏好） */
+const PINNED_COLLAPSED_KEY = 'flowx.workflow-list.pinned-collapsed'
 
 /**
  * 列表页状态缓存：从列表进入画布再返回时，恢复「已加载的分页数据 + 滚动位置」。
@@ -65,6 +79,16 @@ function applyExecutionEvent(
   return next
 }
 
+/** 置顶区排序：同置顶按置顶时间倒序（后置顶的在前），稳定回退到创建时间 */
+function sortPinned(list: Workflow[]): Workflow[] {
+  return [...list].sort((a, b) => {
+    const ta = a.pinnedAt ? Date.parse(a.pinnedAt) : 0
+    const tb = b.pinnedAt ? Date.parse(b.pinnedAt) : 0
+    if (ta !== tb) return tb - ta
+    return String(b.id).localeCompare(String(a.id), undefined, { numeric: true })
+  })
+}
+
 export default function WorkflowListPage() {
   const { t } = useTranslation()
   // 挂载瞬间的缓存快照：state 初始值全部取自它（首帧即可渲染已加载的分页）
@@ -77,7 +101,6 @@ export default function WorkflowListPage() {
   const pageRef = useRef(cached?.page ?? 0)
   const loadingRef = useRef(false)
   const hasMoreRef = useRef(cached?.hasMore ?? true)
-  const [descWorkflow, setDescWorkflow] = useState<Workflow | null>(null)
   const setCurrentWorkflow = useWorkflowStore((s) => s.setCurrentWorkflow)
   const { confirm, dialog } = useConfirm()
 
@@ -87,6 +110,17 @@ export default function WorkflowListPage() {
     cached?.filters ?? { search: '', status: '', execStatus: '', node: '' }
   )
   const [nodeOptions, setNodeOptions] = useState<string[]>([])
+
+  // 缩略图展开状态：默认收起（用户要求）；按会话记忆，刷新重置
+  const [expandedThumbs, setExpandedThumbs] = useState<Set<string>>(new Set())
+  // 置顶区折叠：跨会话记忆（localStorage）
+  const [pinnedCollapsed, setPinnedCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(PINNED_COLLAPSED_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
 
   // 滚动容器与最近一次滚动位置（返回列表时据此复位）
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -137,23 +171,23 @@ export default function WorkflowListPage() {
           exec_status: filters.execStatus || undefined,
           node: filters.node || undefined,
         })
-      const items = res.data?.items || []
-      const totalCount = res.data?.total ?? 0
-      pageRef.current = page
-      hasMoreRef.current = page * PAGE_SIZE < totalCount
-      setTotal(totalCount)
-      setWorkflows((prev) => {
-        if (!append) return items
-        const existing = new Set(prev.map((w) => w.id))
-        return [...prev, ...items.filter((w) => !existing.has(w.id))]
-      })
-    } catch (err) {
-      console.error('Failed to load workflows:', err)
-    } finally {
-      loadingRef.current = false
-      setLoading(false)
-      setLoadingMore(false)
-    }
+        const items = res.data?.items || []
+        const totalCount = res.data?.total ?? 0
+        pageRef.current = page
+        hasMoreRef.current = page * PAGE_SIZE < totalCount
+        setTotal(totalCount)
+        setWorkflows((prev) => {
+          if (!append) return items
+          const existing = new Set(prev.map((w) => w.id))
+          return [...prev, ...items.filter((w) => !existing.has(w.id))]
+        })
+      } catch (err) {
+        console.error('Failed to load workflows:', err)
+      } finally {
+        loadingRef.current = false
+        setLoading(false)
+        setLoadingMore(false)
+      }
     },
     [filters]
   )
@@ -199,27 +233,55 @@ export default function WorkflowListPage() {
     return () => cancelAnimationFrame(raf)
   }, [cached])
 
-  // 卡片上的「运行中/成功/失败」随执行事件实时更新，不触发整页刷新
+  // 置顶区折叠状态持久化
+  useEffect(() => {
+    try {
+      localStorage.setItem(PINNED_COLLAPSED_KEY, pinnedCollapsed ? '1' : '0')
+    } catch {
+      // ignore
+    }
+  }, [pinnedCollapsed])
+
+  // 卡片上的「运行中/成功/失败」随执行事件实时更新，不触发整页刷新；
+  // 同时监听 workflow.updated：画布参数编辑落库后，服务端广播该事件，
+  // 此处就地更新缓存中对应工作流 —— 修复「画布改了图片 → 返回列表 → 再进画布
+  // 还是旧图」的问题（之前列表缓存里的 yamlConfig 是改动前的旧对象，
+  // 画布因 id 相同跳过 GET，直接用了旧 yamlConfig）。
   useEventStream('/api/v1/events', (type, data) => {
-    if (type !== 'execution.started' && type !== 'execution.completed') return
-    const payload = data as { workflow_id?: number | string; status?: string } | null
-    if (!payload || payload.workflow_id === undefined || payload.workflow_id === null) return
-    const workflowId = String(payload.workflow_id)
-    const status = (payload.status || '').toLowerCase()
-    setWorkflows((prev) =>
-      prev.map((w) =>
-        String(w.id) === workflowId
-          ? {
-              ...w,
-              stats: applyExecutionEvent(
-                normalizeStats(w.stats),
-                type === 'execution.started' ? 'started' : 'completed',
-                status
-              ),
-            }
-          : w
+    if (type === 'execution.started' || type === 'execution.completed') {
+      const payload = data as { workflow_id?: number | string; status?: string } | null
+      if (!payload || payload.workflow_id === undefined || payload.workflow_id === null) return
+      const workflowId = String(payload.workflow_id)
+      const status = (payload.status || '').toLowerCase()
+      setWorkflows((prev) =>
+        prev.map((w) =>
+          String(w.id) === workflowId
+            ? {
+                ...w,
+                stats: applyExecutionEvent(
+                  normalizeStats(w.stats),
+                  type === 'execution.started' ? 'started' : 'completed',
+                  status
+                ),
+              }
+            : w
+        )
       )
-    )
+      return
+    }
+    if (type === 'workflow.updated') {
+      const payload = data as Partial<Workflow> & { id?: number | string } | null
+      if (!payload || payload.id === undefined || payload.id === null) return
+      const id = String(payload.id)
+      setWorkflows((prev) =>
+        prev.map((w) =>
+          String(w.id) === id
+            ? // 保留列表专有字段（stats），其余以服务端广播为准（含最新 yamlConfig）
+              { ...w, ...payload, id: w.id, stats: w.stats }
+            : w
+        )
+      )
+    }
   })
 
   // 滚动到底部附近时懒加载下一页；同时记录滚动位置供返回列表时复位
@@ -235,10 +297,40 @@ export default function WorkflowListPage() {
     }
   }
 
-  const openDescription = (wf: Workflow, e: React.MouseEvent) => {
+  const toggleThumb = (wf: Workflow, e: React.MouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
-    setDescWorkflow(wf)
+    const id = String(wf.id)
+    setExpandedThumbs((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const handlePin = async (wf: Workflow, e: React.MouseEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const next = !wf.pinned
+    // 乐观更新：本地立即翻转，服务端失败再回滚
+    setWorkflows((prev) =>
+      prev.map((w) =>
+        String(w.id) === String(wf.id)
+          ? { ...w, pinned: next, pinnedAt: next ? new Date().toISOString() : undefined }
+          : w
+      )
+    )
+    try {
+      await pinWorkflow(String(wf.id), next)
+    } catch (err) {
+      setWorkflows((prev) =>
+        prev.map((w) =>
+          String(w.id) === String(wf.id) ? { ...w, pinned: wf.pinned, pinnedAt: wf.pinnedAt } : w
+        )
+      )
+      toast.error(err instanceof Error ? err.message : String(err))
+    }
   }
 
   const handleDelete = async (wf: Workflow, e: React.MouseEvent) => {
@@ -259,6 +351,102 @@ export default function WorkflowListPage() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
+  }
+
+  // 置顶区与普通区分组；普通区顺序完全由服务端（pinned DESC, pinned_at DESC, created_at DESC）给出
+  const pinnedWorkflows = useMemo(() => sortPinned(workflows.filter((w) => w.pinned)), [workflows])
+  const normalWorkflows = useMemo(() => workflows.filter((w) => !w.pinned), [workflows])
+
+  const renderCard = (wf: Workflow) => {
+    const stats = normalizeStats(wf.stats)
+    const id = String(wf.id)
+    const thumbExpanded = expandedThumbs.has(id)
+    return (
+      <Link
+        key={wf.id}
+        to={`/canvas/${wf.id}`}
+        onClick={() => setCurrentWorkflow(wf)}
+        className="glass-panel p-4 rounded-xl flex flex-col gap-3
+                   hover:bg-white/5 hover:border-white/15 transition-colors group"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className="shrink-0 font-mono text-[11px] px-1.5 py-0.5 rounded
+                           bg-white/10 text-white/50"
+                title={`${t('workflow.idLabel')}: ${wf.id}`}
+              >
+                #{wf.id}
+              </span>
+              <h3 className="text-white/90 font-medium truncate">{wf.name}</h3>
+              {wf.pinned && <Pin size={12} className="shrink-0 text-amber-300/80" />}
+            </div>
+            {/* 描述直接内联显示（用户要求去掉「点击按钮才显示」的弹窗交互） */}
+            {wf.description && (
+              <p className="text-sm text-white/55 mt-1 line-clamp-2">{wf.description}</p>
+            )}
+            <div className="h-5 mt-1.5 flex items-center">
+              {stats.running > 0 && (
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-emerald-300/90">
+                  <span className="relative flex h-1.5 w-1.5">
+                    <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75 animate-ping" />
+                    <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  </span>
+                  {t('workflow.running')} · {stats.running}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              onClick={(e) => handlePin(wf, e)}
+              className="p-2 rounded-lg text-white/50 hover:text-amber-300 hover:bg-white/10
+                         transition-colors"
+              title={wf.pinned ? t('workflow.unpin') : t('workflow.pin')}
+            >
+              {wf.pinned ? <PinOff size={16} /> : <Pin size={16} />}
+            </button>
+            <button
+              onClick={(e) => handleDelete(wf, e)}
+              className="p-2 rounded-lg text-white/50 hover:text-red-400 hover:bg-white/10
+                         transition-colors"
+              title={t('common.delete')}
+            >
+              <Trash2 size={16} />
+            </button>
+          </div>
+        </div>
+
+        {/* 结构缩略图：默认收起（用户要求），点 chevron 展开；样式与画布收缩节点一致 */}
+        <button
+          onClick={(e) => toggleThumb(wf, e)}
+          className="flex items-center gap-1 text-[11px] text-white/35 hover:text-white/60
+                     transition-colors self-start -mt-1"
+          title={thumbExpanded ? t('workflow.collapseThumbnail') : t('workflow.expandThumbnail')}
+        >
+          {thumbExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          {thumbExpanded ? t('workflow.collapseThumbnail') : t('workflow.expandThumbnail')}
+        </button>
+        {thumbExpanded && <WorkflowThumbnail yamlConfig={wf.yamlConfig} className="h-36" />}
+
+        <div className="flex items-center gap-4 text-[11px] text-white/45">
+          <span className="inline-flex items-center gap-1">
+            <Activity size={12} />
+            {t('workflow.statTotal')} {stats.total}
+          </span>
+          <span className="inline-flex items-center gap-1 text-emerald-400/80">
+            <CheckCircle2 size={12} />
+            {t('workflow.statSuccess')} {stats.success}
+          </span>
+          <span className="inline-flex items-center gap-1 text-rose-400/80">
+            <XCircle size={12} />
+            {t('workflow.statFailed')} {stats.failed}
+          </span>
+        </div>
+      </Link>
+    )
   }
 
   return (
@@ -344,144 +532,44 @@ export default function WorkflowListPage() {
             {t('workflow.empty')}
           </div>
         ) : (
-          <div className="grid gap-4 lg:grid-cols-2">
-            {workflows.map((wf) => {
-              const stats = normalizeStats(wf.stats)
-              return (
-                <Link
-                  key={wf.id}
-                  to={`/canvas/${wf.id}`}
-                  onClick={() => setCurrentWorkflow(wf)}
-                  className="glass-panel p-4 rounded-xl flex flex-col gap-3
-                             hover:bg-white/5 hover:border-white/15 transition-colors group"
+          <div className="space-y-4">
+            {/* 置顶区（可整组折叠，跨会话记忆） */}
+            {pinnedWorkflows.length > 0 && (
+              <div className="space-y-3">
+                <button
+                  onClick={() => setPinnedCollapsed((v) => !v)}
+                  className="flex items-center gap-1.5 text-xs text-amber-300/80
+                             hover:text-amber-300 transition-colors"
+                  title={pinnedCollapsed ? t('workflow.expandPinned') : t('workflow.collapsePinned')}
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className="shrink-0 font-mono text-[11px] px-1.5 py-0.5 rounded
-                                     bg-white/10 text-white/50"
-                          title={`${t('workflow.idLabel')}: ${wf.id}`}
-                        >
-                          #{wf.id}
-                        </span>
-                        <h3 className="text-white/90 font-medium truncate">{wf.name}</h3>
-                      </div>
-                      <div className="h-5 mt-1.5 flex items-center">
-                        {stats.running > 0 && (
-                          <span className="inline-flex items-center gap-1.5 text-[11px] text-emerald-300/90">
-                            <span className="relative flex h-1.5 w-1.5">
-                              <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75 animate-ping" />
-                              <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                            </span>
-                            {t('workflow.running')} · {stats.running}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        onClick={(e) => openDescription(wf, e)}
-                        className="p-2 rounded-lg text-white/50 hover:text-white hover:bg-white/10
-                                   transition-colors"
-                        title={t('workflow.viewDescription')}
-                      >
-                        <FileText size={16} />
-                      </button>
-                      <button
-                        onClick={(e) => handleDelete(wf, e)}
-                        className="p-2 rounded-lg text-white/50 hover:text-red-400 hover:bg-white/10
-                                   transition-colors"
-                        title={t('common.delete')}
-                      >
-                        <Trash2 size={16} />
-                      </button>
-                    </div>
+                  {pinnedCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                  <Pin size={12} />
+                  {t('workflow.pinnedGroup')} · {pinnedWorkflows.length}
+                </button>
+                {!pinnedCollapsed && (
+                  <div className="grid gap-4 lg:grid-cols-2">
+                    {pinnedWorkflows.map(renderCard)}
                   </div>
-
-                  {/* 结构缩略图：只读小图，直观看出节点与连线 */}
-                  <WorkflowThumbnail yamlConfig={wf.yamlConfig} className="h-32" />
-
-                  <div className="flex items-center gap-4 text-[11px] text-white/45">
-                    <span className="inline-flex items-center gap-1">
-                      <Activity size={12} />
-                      {t('workflow.statTotal')} {stats.total}
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-emerald-400/80">
-                      <CheckCircle2 size={12} />
-                      {t('workflow.statSuccess')} {stats.success}
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-rose-400/80">
-                      <XCircle size={12} />
-                      {t('workflow.statFailed')} {stats.failed}
-                    </span>
-                  </div>
-                </Link>
-              )
-            })}
-            {loadingMore && (
-              <div className="col-span-full text-center py-3 text-white/30 text-sm">
-                {t('common.loading')}
+                )}
               </div>
             )}
+
+            {/* 普通区 */}
+            {normalWorkflows.length > 0 && (
+              <div className="grid gap-4 lg:grid-cols-2">{normalWorkflows.map(renderCard)}</div>
+            )}
+
+            {loadingMore && (
+              <div className="text-center py-3 text-white/30 text-sm">{t('common.loading')}</div>
+            )}
             {!loadingMore && workflows.length < total && (
-              <div className="col-span-full text-center py-3 text-white/20 text-xs">
+              <div className="text-center py-3 text-white/20 text-xs">
                 {t('common.loadedCount', { loaded: workflows.length, total })}
               </div>
             )}
           </div>
         )}
       </div>
-
-      {/* 描述弹窗：列表不再内联展示描述，按需查看 */}
-      <AnimatePresence>
-        {descWorkflow && (
-          <>
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setDescWorkflow(null)}
-              className="fixed inset-0 z-[90] bg-black/60 backdrop-blur-sm"
-            />
-            <motion.div
-              initial={{ opacity: 0, scale: 0.96 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.96 }}
-              className="fixed inset-0 z-[90] flex items-center justify-center p-4 pointer-events-none"
-            >
-              <div
-                className="w-full max-w-lg max-h-[70vh] flex flex-col bg-panel/95 backdrop-blur-2xl
-                           border border-white/10 rounded-2xl p-5 pointer-events-auto
-                           shadow-2xl shadow-black/40"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <h3 className="text-white/90 font-semibold text-sm truncate">
-                      {descWorkflow.name}
-                    </h3>
-                    <span className="font-mono text-[11px] text-white/40">
-                      {t('workflow.descriptionTitle')} · #{descWorkflow.id}
-                    </span>
-                  </div>
-                  <button
-                    onClick={() => setDescWorkflow(null)}
-                    className="shrink-0 p-1.5 rounded-lg text-white/50 hover:text-white hover:bg-white/10
-                               transition-colors"
-                    title={t('common.close')}
-                  >
-                    <X size={16} />
-                  </button>
-                </div>
-                <div className="mt-3 overflow-auto text-sm text-white/70 whitespace-pre-wrap break-words">
-                  {descWorkflow.description || t('workflow.noDescription')}
-                </div>
-              </div>
-            </motion.div>
-          </>
-        )}
-      </AnimatePresence>
 
       {dialog}
     </motion.div>

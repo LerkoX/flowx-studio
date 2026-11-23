@@ -284,6 +284,11 @@ type Workflow struct {
 	// baseRevision 回传其编辑所基于的版本，不一致说明期间被他端改过 → 409。
 	Revision     string `json:"revision,omitempty" db:"-"`
 	BaseRevision string `json:"baseRevision,omitempty" db:"-"`
+	// 置顶标记：pinned=1 排在列表最前；PinnedAt 用于同置顶内倒序（后置顶的在前）。
+	// 不参与乐观锁哈希（ComputeRevision 只看 name/description/intent/yamlConfig/status），
+	// 置顶/取消置顶不视为内容变更。
+	Pinned   bool       `json:"pinned" db:"pinned"`
+	PinnedAt *time.Time `json:"pinnedAt,omitempty" db:"pinned_at"`
 }
 
 // WorkflowStats 工作流执行统计（按 executions 表聚合）

@@ -188,7 +188,7 @@ func (s *WorkflowService) List(f ListFilter, page, pageSize int) (*model.Paginat
 		return nil, fmt.Errorf("failed to count workflows: %w", err)
 	}
 
-	query := "SELECT * FROM workflows " + whereClause + " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+	query := "SELECT * FROM workflows " + whereClause + " ORDER BY pinned DESC, pinned_at DESC, created_at DESC LIMIT ? OFFSET ?"
 	args = append(args, pageSize, (page-1)*pageSize)
 
 	var workflows []model.Workflow
@@ -379,6 +379,30 @@ func (s *WorkflowService) Delete(id int64) error {
 	})
 
 	return nil
+}
+
+// SetPinned 置顶/取消置顶。置顶记录 pinned_at 用于同置顶内倒序；
+// 走独立入口而非 Update，避免触发 yamlConfig 乐观锁校验（置顶不是内容变更）。
+func (s *WorkflowService) SetPinned(id int64, pinned bool) (*model.Workflow, error) {
+	var pinnedAt *time.Time
+	if pinned {
+		now := time.Now()
+		pinnedAt = &now
+	}
+	res, err := s.db.Exec("UPDATE workflows SET pinned = ?, pinned_at = ? WHERE id = ?", pinned, pinnedAt, id)
+	if err != nil {
+		return nil, fmt.Errorf("failed to set pinned: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, fmt.Errorf("workflow not found")
+	}
+	wf, err := s.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	s.auditRecord("pin_workflow", fmt.Sprintf("%d", id), fmt.Sprintf("pinned=%v", pinned))
+	s.eventBus.Publish(event.Event{Type: "workflow.updated", Data: wf})
+	return wf, nil
 }
 
 // ErrTooManyConcurrentExecutions 达到系统配置 max_concurrent_executions 上限

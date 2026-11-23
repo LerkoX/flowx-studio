@@ -34,6 +34,7 @@ func (h *WorkflowHandler) RegisterRoutes(r *gin.RouterGroup) {
 		workflows.GET("/:id", h.Get)
 		workflows.PUT("/:id", h.Update)
 		workflows.DELETE("/:id", h.Delete)
+		workflows.POST("/:id/pin", h.SetPinned)
 		workflows.GET("/:id/executors", h.GetWorkflowExecutors)
 		workflows.POST("/:id/run", h.Run)
 		workflows.POST("/:id/mock", h.MockRun)
@@ -165,6 +166,32 @@ func (h *WorkflowHandler) Delete(c *gin.Context) {
 	}
 
 	Success(c, gin.H{"message": "workflow deleted"})
+}
+
+// SetPinned 置顶/取消置顶（POST /workflows/:id/pin，body {"pinned": true|false}）。
+// 独立于 Update：置顶不是内容变更，不触发 yamlConfig 乐观锁校验。
+func (h *WorkflowHandler) SetPinned(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		Error(c, http.StatusBadRequest, "invalid workflow id")
+		return
+	}
+	var req struct {
+		Pinned bool `json:"pinned"`
+	}
+	if !BindJSON(c, &req) {
+		return
+	}
+	wf, err := h.service.SetPinned(id, req.Pinned)
+	if err != nil {
+		if strings.Contains(err.Error(), "not found") {
+			Error(c, http.StatusNotFound, err.Error())
+			return
+		}
+		Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	Success(c, gin.H{"id": id, "pinned": wf.Pinned, "pinnedAt": wf.PinnedAt})
 }
 
 // Run 执行工作流
