@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { Maximize, Minus, Plus } from 'lucide-react'
 import type { Edge, Node } from '@xyflow/react'
 import type { ParsedGroup } from '@/utils/mermaidParser'
 import { cn } from '@/utils/cn'
@@ -195,11 +196,10 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
   const [visible, setVisible] = useState(false)
   const [graph, setGraph] = useState<ThumbGraph | null | undefined>(undefined)
 
-  // 交互式视口：单指拖动平移、双指捏合缩放（viewBox 变换，SVG 内所有元素随动）。
-  // 初始 viewBox 为整图；一旦用户交互过就脱离「整图适配」状态。
+  // 交互式视口：单指/鼠标拖动平移；缩放用右下角 ± 按钮（viewBox 变换，
+  // SVG 内所有元素随动）。初始 viewBox 为整图。
   const [view, setView] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
   const pointersRef = useRef(new Map<number, { x: number; y: number }>())
-  const pinchRef = useRef<{ dist: number; cx: number; cy: number } | null>(null)
 
   // 进入视口前不解析（50 条列表首屏不会一次性解析全部 YAML）
   useEffect(() => {
@@ -237,36 +237,11 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
     }
   }, [visible, yamlConfig])
 
-  // 屏幕坐标 → SVG 用户坐标（考虑 viewBox 与容器实际尺寸的映射）
-  const toSvgPoint = (clientX: number, clientY: number) => {
-    const el = containerRef.current
-    if (!el || !view) return { x: 0, y: 0 }
-    const rect = el.getBoundingClientRect()
-    // preserveAspectRatio="xMidYMid meet"：取较小缩放，内容居中，需扣除留白
-    const scale = Math.min(rect.width / view.w, rect.height / view.h)
-    const offsetX = (rect.width - view.w * scale) / 2
-    const offsetY = (rect.height - view.h * scale) / 2
-    return {
-      x: view.x + (clientX - rect.left - offsetX) / scale,
-      y: view.y + (clientY - rect.top - offsetY) / scale,
-    }
-  }
-
   const onPointerDown = (e: React.PointerEvent) => {
     e.preventDefault()
     e.stopPropagation()
     ;(e.target as Element).setPointerCapture?.(e.pointerId)
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
-    if (pointersRef.current.size === 2 && view) {
-      const [a, b] = [...pointersRef.current.values()]
-      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
-      const svgMid = toSvgPoint(mid.x, mid.y)
-      pinchRef.current = {
-        dist: Math.hypot(a.x - b.x, a.y - b.y),
-        cx: svgMid.x,
-        cy: svgMid.y,
-      }
-    }
   }
 
   const onPointerMove = (e: React.PointerEvent) => {
@@ -275,51 +250,49 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
     e.stopPropagation()
     const prev = pointersRef.current.get(e.pointerId)!
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
-
-    if (pointersRef.current.size === 1) {
-      // 单指平移：按 SVG 坐标系换算位移
-      const el = containerRef.current
-      if (!el) return
-      const rect = el.getBoundingClientRect()
-      const scale = Math.min(rect.width / view.w, rect.height / view.h)
-      setView({ ...view, x: view.x - (e.clientX - prev.x) / scale, y: view.y - (e.clientY - prev.y) / scale })
-      return
-    }
-
-    if (pointersRef.current.size === 2 && pinchRef.current) {
-      // 双指捏合：以初始中点为锚缩放
-      const [a, b] = [...pointersRef.current.values()]
-      const dist = Math.hypot(a.x - b.x, a.y - b.y)
-      const { dist: dist0, cx, cy } = pinchRef.current
-      if (dist0 <= 0) return
-      const factor = dist0 / dist
-      const minW = 120 // 放大上限（viewBox 越小放得越大）
-      const maxW = graph ? Number(graph.viewBox.split(' ')[2]) * 3 : Infinity // 缩小上限
-      const newW = Math.min(maxW, Math.max(minW, view.w * factor))
-      const newH = newW * (view.h / view.w)
-      setView({
-        x: cx - ((cx - view.x) / view.w) * newW,
-        y: cy - ((cy - view.y) / view.h) * newH,
-        w: newW,
-        h: newH,
-      })
-    }
+    if (pointersRef.current.size !== 1) return
+    // 单指平移：按 SVG 坐标系换算位移
+    const el = containerRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const scale = Math.min(rect.width / view.w, rect.height / view.h)
+    setView({ ...view, x: view.x - (e.clientX - prev.x) / scale, y: view.y - (e.clientY - prev.y) / scale })
   }
 
   const onPointerUp = (e: React.PointerEvent) => {
     e.preventDefault()
     e.stopPropagation()
     pointersRef.current.delete(e.pointerId)
-    if (pointersRef.current.size < 2) pinchRef.current = null
+  }
+
+  // 以当前视口中心为锚缩放；factor<1 放大、>1 缩小
+  const zoomBy = (factor: number) => {
+    if (!view || !graph) return
+    const fullW = Number(graph.viewBox.split(' ')[2])
+    const minW = 120 // 放大上限（viewBox 越小放得越大）
+    const maxW = fullW * 3 // 缩小上限
+    const newW = Math.min(maxW, Math.max(minW, view.w * factor))
+    const newH = newW * (view.h / view.w)
+    setView({
+      x: view.x + (view.w - newW) / 2,
+      y: view.y + (view.h - newH) / 2,
+      w: newW,
+      h: newH,
+    })
+  }
+
+  // 复位到整图
+  const resetView = () => {
+    if (!graph) return
+    const [x, y, w, h] = graph.viewBox.split(' ').map(Number)
+    setView({ x, y, w, h })
   }
 
   // 双击复位到整图
   const onDoubleClick = (e: React.MouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
-    if (!graph) return
-    const [x, y, w, h] = graph.viewBox.split(' ').map(Number)
-    setView({ x, y, w, h })
+    resetView()
   }
 
   return (
@@ -463,6 +436,31 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
             )
           )}
         </svg>
+      )}
+      {/* 缩放控制按钮：右下角 ±/复位（点击不触发卡片跳转） */}
+      {graph && (
+        <div className="absolute bottom-2 right-2 flex flex-col gap-1">
+          {[
+            { icon: <Plus size={14} />, onClick: () => zoomBy(0.7), title: '+' },
+            { icon: <Minus size={14} />, onClick: () => zoomBy(1 / 0.7), title: '−' },
+            { icon: <Maximize size={13} />, onClick: resetView, title: '⤢' },
+          ].map((btn, i) => (
+            <button
+              key={i}
+              onClick={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                btn.onClick()
+              }}
+              className="w-7 h-7 flex items-center justify-center rounded-md
+                         bg-black/40 border border-white/15 text-white/60
+                         hover:text-white hover:bg-black/60 transition-colors"
+              title={btn.title}
+            >
+              {btn.icon}
+            </button>
+          ))}
+        </div>
       )}
     </div>
   )
