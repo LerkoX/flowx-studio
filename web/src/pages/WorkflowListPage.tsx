@@ -16,6 +16,24 @@ import type { Workflow, WorkflowStats } from '@/types/workflow'
 // 列表分页大小：滚动到底时按 50 条一页懒加载
 const PAGE_SIZE = 50
 
+/**
+ * 列表页状态缓存：从列表进入画布再返回时，恢复「已加载的分页数据 + 滚动位置」。
+ *
+ * 用模块级变量（不落 storage）：仅在同一前端会话内有效，刷新页面即重置——
+ * 既避免把几百条工作流序列化进 sessionStorage，也不会让过期数据长期驻留。
+ */
+interface WorkflowListCache {
+  workflows: Workflow[]
+  total: number
+  page: number
+  hasMore: boolean
+  filters: { search: string; status: string; execStatus: string; node: string }
+  searchInput: string
+  scrollTop: number
+}
+
+let listCache: WorkflowListCache | null = null
+
 const EMPTY_STATS: WorkflowStats = { total: 0, running: 0, success: 0, failed: 0, cancelled: 0 }
 
 // 事件里 workflow_id 为数字，工作流 id 在 JSON 里同样是数字，统一转字符串比较
@@ -49,22 +67,30 @@ function applyExecutionEvent(
 
 export default function WorkflowListPage() {
   const { t } = useTranslation()
-  const [workflows, setWorkflows] = useState<Workflow[]>([])
-  const [total, setTotal] = useState(0)
-  const [loading, setLoading] = useState(true)
+  // 挂载瞬间的缓存快照：state 初始值全部取自它（首帧即可渲染已加载的分页）
+  const cached = useRef<WorkflowListCache | null>(listCache).current
+  const [workflows, setWorkflows] = useState<Workflow[]>(cached?.workflows ?? [])
+  const [total, setTotal] = useState(cached?.total ?? 0)
+  const [loading, setLoading] = useState(!cached)
   const [loadingMore, setLoadingMore] = useState(false)
   // 已加载页码与并发保护用 ref：滚动事件高频触发，state 闭包可能读到旧值
-  const pageRef = useRef(0)
+  const pageRef = useRef(cached?.page ?? 0)
   const loadingRef = useRef(false)
-  const hasMoreRef = useRef(true)
+  const hasMoreRef = useRef(cached?.hasMore ?? true)
   const [descWorkflow, setDescWorkflow] = useState<Workflow | null>(null)
   const setCurrentWorkflow = useWorkflowStore((s) => s.setCurrentWorkflow)
   const { confirm, dialog } = useConfirm()
 
   // 过滤：关键字（防抖后入 filters）+ 状态下拉 + 最近运行下拉 + 包含节点下拉
-  const [searchInput, setSearchInput] = useState('')
-  const [filters, setFilters] = useState({ search: '', status: '', execStatus: '', node: '' })
+  const [searchInput, setSearchInput] = useState(cached?.searchInput ?? '')
+  const [filters, setFilters] = useState(
+    cached?.filters ?? { search: '', status: '', execStatus: '', node: '' }
+  )
   const [nodeOptions, setNodeOptions] = useState<string[]>([])
+
+  // 滚动容器与最近一次滚动位置（返回列表时据此复位）
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const scrollTopRef = useRef(cached?.scrollTop ?? 0)
 
   // 关键字防抖 300ms，避免每敲一个字符就请求
   useEffect(() => {
@@ -132,10 +158,46 @@ export default function WorkflowListPage() {
     [filters]
   )
 
-  // 过滤条件变化 → 重置分页从头加载
+  // 过滤条件变化 → 重置分页从头加载；首次挂载若命中缓存则直接复用已加载数据
+  //（否则分页会被清零、列表变短，滚动位置无处可恢复）
+  const filtersKey = `${filters.search}|${filters.status}|${filters.execStatus}|${filters.node}`
+  const firstLoadRef = useRef(true)
   useEffect(() => {
-    loadPage(1, false)
-  }, [loadPage])
+    if (firstLoadRef.current) {
+      firstLoadRef.current = false
+      if (cached) return
+    }
+    void loadPage(1, false)
+    // loadPage 仅在 filters 变化时换引用，与 filtersKey 同步变化
+  }, [filtersKey, loadPage, cached])
+
+  // 数据 / 过滤条件变化时写回缓存（滚动位置取最近一次 onScroll 记录值）
+  useEffect(() => {
+    listCache = {
+      workflows,
+      total,
+      page: pageRef.current,
+      hasMore: hasMoreRef.current,
+      filters,
+      searchInput,
+      scrollTop: scrollTopRef.current,
+    }
+  }, [workflows, total, filters, searchInput])
+
+  // 从画布返回：内容已由缓存首帧渲染，等两帧让布局稳定后再恢复滚动位置
+  //（缩略图是同步 SVG，高度固定，无需再等异步资源）
+  useEffect(() => {
+    const el = scrollRef.current
+    const target = cached?.scrollTop ?? 0
+    if (!el || target <= 0) return
+    let raf = requestAnimationFrame(() => {
+      raf = requestAnimationFrame(() => {
+        el.scrollTop = target
+        scrollTopRef.current = el.scrollTop
+      })
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [cached])
 
   // 卡片上的「运行中/成功/失败」随执行事件实时更新，不触发整页刷新
   useEventStream('/api/v1/events', (type, data) => {
@@ -160,9 +222,13 @@ export default function WorkflowListPage() {
     )
   })
 
-  // 滚动到底部附近时懒加载下一页
+  // 滚动到底部附近时懒加载下一页；同时记录滚动位置供返回列表时复位
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget
+    scrollTopRef.current = el.scrollTop
+    // 直接写回模块级缓存：滚动不会触发上面的缓存写回 effect（它只跟数据/过滤条件），
+    // 而用户很可能「滚一下 → 点开画布 → 直接返回」，需要这一行保证位置不丢
+    if (listCache) listCache.scrollTop = el.scrollTop
     if (!hasMoreRef.current || loadingRef.current) return
     if (el.scrollTop + el.clientHeight >= el.scrollHeight - 120) {
       void loadPage(pageRef.current + 1, true)
@@ -197,6 +263,7 @@ export default function WorkflowListPage() {
 
   return (
     <motion.div
+      ref={scrollRef}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       className="h-full overflow-auto p-6"

@@ -188,7 +188,7 @@ const GradientEdge = memo(({
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
             }}
             className="absolute flex items-center gap-1 px-2 py-0.5 rounded-full
-              bg-amber-400/10 border border-amber-400/40 backdrop-blur-md
+              bg-amber-400/10 border border-amber-400/40
               text-amber-300 text-[10px] font-mono whitespace-nowrap
               max-w-[180px] overflow-hidden text-ellipsis
               shadow-[0_0_8px_rgba(251,191,36,0.25)] pointer-events-auto"

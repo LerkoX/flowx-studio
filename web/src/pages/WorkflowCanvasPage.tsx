@@ -374,7 +374,7 @@ export default function WorkflowCanvasPage() {
 
         {/* 移动端底部标签栏：当前模式的 tab + 历史执行入口 */}
         <div className="fixed inset-x-0 bottom-0 z-50 h-12
-                        bg-panel/95 backdrop-blur-2xl border-t border-white/10
+                        bg-panel/95 border-t border-white/10
                         flex items-center justify-around px-2 pb-safe">
           {tabs.map((tabItem) => (
             <button

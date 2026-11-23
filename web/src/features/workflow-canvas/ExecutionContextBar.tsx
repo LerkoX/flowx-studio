@@ -124,7 +124,7 @@ export default function ExecutionContextBar({
             exit={{ opacity: 0, y: -4 }}
             transition={{ duration: 0.15 }}
             className="absolute inset-x-0 top-full z-30 max-h-72 overflow-y-auto
-                       bg-panel/95 backdrop-blur-2xl border-b border-white/10
+                       bg-panel/95 border-b border-white/10
                        shadow-xl shadow-black/40 p-2 space-y-1.5"
             onScroll={handleListScroll}
           >

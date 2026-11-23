@@ -1258,7 +1258,7 @@ function WorkflowCanvasInner({
         {/* 控制按钮 - 移动端隐藏 */}
         {!isMobile && (
           <Controls
-            className="!bg-white/5 !border-white/10 !backdrop-blur-xl !rounded-xl"
+            className="!bg-[var(--node-surface)] !border-white/10 !rounded-xl"
             style={{
               // @ts-expect-error React Flow custom style
               button: { background: 'transparent', color: 'rgb(var(--color-ink) / 0.6)', border: 'none' },
@@ -1271,7 +1271,7 @@ function WorkflowCanvasInner({
 
         {/* 小地图：桌面/移动端均显示；移动端抬高避开底部 Tab 栏 */}
         <MiniMap
-          className={`!bg-white/5 !border-white/10 !rounded-xl !backdrop-blur-xl
+          className={`!bg-[var(--node-surface)] !border-white/10 !rounded-xl
                      ${isMobile ? '!mb-14 !mr-2' : ''}`}
           style={{ width: isMobile ? 144 : 200, height: isMobile ? 104 : 150 }}
           nodeColor={(node) => {
@@ -1299,7 +1299,7 @@ function WorkflowCanvasInner({
           宽度可能不足，内层容器支持横向滑动，避免控件互相重叠 */}
       <div
         className={`absolute top-0 inset-x-0 z-10
-                    border-b border-white/10 bg-panel/80 backdrop-blur-2xl
+                    border-b border-white/10 bg-panel/95
                     ${isMobile ? 'h-11' : 'h-12'}`}
       >
         <div

@@ -46,7 +46,7 @@ const TerminalNode = memo(({ data }: NodeProps) => {
       {/* 圆形节点 */}
       <div
         className="w-9 h-9 rounded-full flex items-center justify-center
-                   bg-white/10 border border-white/20 backdrop-blur-xl
+                   bg-[var(--node-surface)] border border-white/20
                    shadow-[0_0_12px_rgba(99,102,241,0.25)]"
       >
         <Icon className="w-4 h-4 text-white/80" fill="currentColor" />

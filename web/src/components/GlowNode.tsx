@@ -297,7 +297,9 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
       )}
 
       {/* 执行中霓虹描边 + 外层呼吸光晕：两层错频闪烁，让运行态在画布上一眼可见。
-          只让边缘发光，不改变节点主体亮度 */}
+          只让边缘发光，不改变节点主体亮度。
+          实现要点：描边层现在是「渐变底」+ 下方不透明卡片盖住中心，只露出外圈 2px，
+          因此节点卡片必须保持不透明底色（见下方 bg-[var(--node-surface)]）。 */}
       {status === 'running' && (
         <>
           <div className="node-neon-halo absolute -inset-[6px] rounded-[26px] pointer-events-none" />
@@ -305,12 +307,15 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
         </>
       )}
 
-      {/* 节点主体 */}
+      {/* 节点主体。
+          ⚠ 这里不能用 backdrop-blur：卡片底下就是正在做 opacity 呼吸的发光层，
+          backdrop-filter 需要每帧重新采样这块动画背景，Chromium 采样失败时会整块
+          回退成白色，表现为运行时「画布全白闪动」。改用等效实色底（--node-surface）后
+          观感几乎一致，且不产生 backdrop root。 */}
       <div
         className={`
           relative rounded-[20px] p-3
-          bg-white/[0.08] border border-white/10
-          backdrop-blur-xl
+          bg-[var(--node-surface)] border border-white/10
           transition-all duration-300
           ${selected ? 'border-white/30' : ''}
           ${hasUI
