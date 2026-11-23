@@ -265,8 +265,13 @@
   }
 }
 
-/* 执行中节点外壳霓虹描边：只让边框呼吸，节点主体保持稳定。
-   运行态要「一眼可见」，所以描边加粗、配色提亮，闪烁幅度拉满（opacity 0.4 ↔ 1）。 */
+/* 执行中节点外壳霓虹描边：**静态常亮，不做呼吸动画**。
+   原因：呼吸动画（opacity）要求该层每帧重新合成；而描边/光晕层带有大半径
+   高斯阴影，绘制面积远大于手机视口时浏览器不会把它稳定提升为合成层，
+   会退化成每帧主线程重绘（每节点每帧 7 次大半径高斯模糊、约 9.7M 像素），
+   表现为运行中的节点在画布上闪动（拖动时更明显）。
+   静态化后该层只栅格化一次，之后复用缓存位图。
+   → 日后若要恢复呼吸效果，请连同「降低栅格化成本」一起做（见改动记录）。 */
 .node-neon-ring {
   /* 渐变描边的实现：整块渐变底 + 上层不透明节点卡片盖住中心，只露出外圈 2px。
      ⚠ 不要改回 -webkit-mask + mask-composite 挖孔：在 React Flow 的 transform
@@ -282,51 +287,20 @@
     0 0 20px rgba(34, 211, 238, 1),
     0 0 44px rgba(34, 211, 238, 0.8),
     0 0 76px rgba(168, 85, 247, 0.6);
-  opacity: 0.5;
-  animation: nodeNeonPulse 1s ease-in-out infinite;
-  /* 强制独立合成层：呼吸只重合成自身，不带着父层（画布/兄弟节点）重栅格化 */
-  will-change: opacity;
-  transform: translateZ(0);
-  isolation: isolate;
+  /* 静态亮度取原呼吸区间 0.55↔1 的中值偏上，观感接近「呼吸的中间态」 */
+  opacity: 0.8;
 }
 
-@keyframes nodeNeonPulse {
-  0%, 100% {
-    opacity: 0.55;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
-/* 执行中节点的外层光晕：与描边错频呼吸，形成「边缘发光闪烁」。
-   只动画 opacity（合成层），不做尺寸缩放——呼吸体现为光的强弱变化，
-   且不像逐帧改 box-shadow 那样触发重绘，几十个节点并发运行也不拖慢画布 */
+/* 执行中节点的外层光晕：同样静态常亮（不再与大半径阴影一起逐帧重绘）。 */
 .node-neon-halo {
   box-shadow:
     0 0 44px 8px rgba(34, 211, 238, 0.9),
     0 0 108px 24px rgba(168, 85, 247, 0.7);
-  opacity: 0.6;
-  animation: nodeNeonHalo 1.1s ease-in-out infinite;
-  /* 同上：独立合成层 + 层叠上下文，避免与大半径阴影一起触发整层重绘 */
-  will-change: opacity;
-  transform: translateZ(0);
-  isolation: isolate;
+  opacity: 0.8;
 }
 
-@keyframes nodeNeonHalo {
-  0%, 100% {
-    opacity: 0.55;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
-/* 无障碍：用户要求减少动效时保留静态发光，不再闪烁 */
+/* 无障碍：用户要求减少动效时连运行中连线也不再呼吸（节点光效已是静态） */
 @media (prefers-reduced-motion: reduce) {
-  .node-neon-ring,
-  .node-neon-halo,
   .edge-neon-halo {
     animation: none;
     opacity: 0.9;

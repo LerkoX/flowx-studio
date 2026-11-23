@@ -296,8 +296,10 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
         />
       )}
 
-      {/* 执行中霓虹描边 + 外层呼吸光晕：两层错频闪烁，让运行态在画布上一眼可见。
-          只让边缘发光，不改变节点主体亮度。
+      {/* 执行中霓虹描边 + 外层光晕：静态常亮，让运行态在画布上一眼可见。
+          ⚠ 不要给这两层加 opacity 呼吸动画：它们带大半径高斯阴影，面积远大于
+          手机视口时浏览器不会稳定提升为合成层，会退化成每帧重绘（手机上表现
+          为节点闪动）。详见 index.css 中 .node-neon-ring 的注释。
           实现要点：描边层现在是「渐变底」+ 下方不透明卡片盖住中心，只露出外圈 2px，
           因此节点卡片必须保持不透明底色（见下方 bg-[var(--node-surface)]）。 */}
       {status === 'running' && (
@@ -308,7 +310,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
       )}
 
       {/* 节点主体。
-          ⚠ 这里不能用 backdrop-blur：卡片底下就是正在做 opacity 呼吸的发光层，
+          ⚠ 这里不能用 backdrop-blur：卡片底下就是正在发光的运行态图层，
           backdrop-filter 需要每帧重新采样这块动画背景，Chromium 采样失败时会整块
           回退成白色，表现为运行时「画布全白闪动」。改用等效实色底（--node-surface）后
           观感几乎一致，且不产生 backdrop root。 */}
@@ -316,7 +318,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
         className={`
           relative rounded-[20px] p-3
           bg-[var(--node-surface)] border border-white/10
-          transition-all duration-300
+          transition-colors duration-300
           ${selected ? 'border-white/30' : ''}
           ${hasUI
             ? 'min-w-[140px]'
@@ -331,10 +333,10 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
           boxShadow: selected
             ? `0 0 20px ${config.color}40, inset 0 1px 0 rgb(var(--color-ink) / 0.05)`
             : status === 'running'
-              // 静态边缘光：闪烁交给 .node-neon-ring / .node-neon-halo 两层动画
+              // 静态边缘光：光效层已静态化（无呼吸动画）
               ? '0 0 44px rgba(34,211,238,0.9), 0 0 92px rgba(34,211,238,0.5), 0 0 144px rgba(168,85,247,0.45), inset 0 1px 0 rgb(var(--color-ink) / 0.05)'
               : status === 'failed'
-                // 失败是终态：静态红光常亮，不做呼吸闪烁
+                // 失败是终态：静态红光常亮
                 ? '0 0 44px rgba(251,113,133,0.9), 0 0 92px rgba(251,113,133,0.55), inset 0 1px 0 rgb(var(--color-ink) / 0.05)'
                 : 'inset 0 1px 0 rgb(var(--color-ink) / 0.05)',
         }}
