@@ -50,6 +50,7 @@ func (h *WorkflowHandler) RegisterRoutes(r *gin.RouterGroup) {
 		executions.GET("/:id/nodes", h.GetExecutionNodes)
 		executions.GET("/:id/yaml", h.GetExecutionYAML)
 		executions.POST("/:id/continue", h.ContinueExecution)
+		executions.POST("/:id/reset-from-node", h.ResetExecutionFromNode)
 		executions.POST("/:id/pause", h.PauseExecution)
 		executions.POST("/:id/resume", h.ResumeExecution)
 		executions.POST("/:id/cancel", h.CancelExecution)
@@ -315,6 +316,33 @@ func (h *WorkflowHandler) ContinueExecution(c *gin.Context) {
 	}
 
 	Success(c, gin.H{"executionId": id, "status": "running"})
+}
+
+// ResetExecutionFromNode 把指定节点及其全部下游重置为未执行态（不运行）。
+// POST /executions/:id/reset-from-node，body {"node_id": "B"}；
+// 之后调 /continue（可带修改后的 yaml）即从该节点开始重跑，上游输出复用。
+func (h *WorkflowHandler) ResetExecutionFromNode(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		Error(c, http.StatusBadRequest, "invalid execution id")
+		return
+	}
+
+	var req struct {
+		NodeID string `json:"node_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.NodeID == "" {
+		Error(c, http.StatusBadRequest, "node_id is required")
+		return
+	}
+
+	reset, err := h.service.ResetExecutionFromNode(id, req.NodeID)
+	if err != nil {
+		Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	Success(c, gin.H{"executionId": id, "resetNodes": reset})
 }
 
 // PauseExecution 暂停运行中的执行实例（层边界暂停：当前层节点跑完后挂起）

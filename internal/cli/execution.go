@@ -287,6 +287,7 @@ func newExecutionContinueCmd() *cobra.Command {
 	var file string
 	var follow bool
 	var noRun bool
+	var from string
 	cmd := &cobra.Command{
 		Use:   "continue",
 		Short: "Continue a finished execution, optionally adding/modifying nodes via a new workflow YAML",
@@ -296,6 +297,27 @@ func newExecutionContinueCmd() *cobra.Command {
 			}
 			if id <= 0 {
 				return fmt.Errorf("--id is required. Run `flowx-studio execution continue --schema` for the parameter contract")
+			}
+			// --from：先把指定节点及其全部下游重置为未执行态，再走正常续跑流程
+			// （可叠加 --file 修改被重置节点的配置，实现「从某节点改参重跑」）
+			if from != "" {
+				data, err := do(cmd.Context(), http.MethodPost,
+					"/executions/"+strconv.FormatInt(id, 10)+"/reset-from-node",
+					nil, map[string]interface{}{"node_id": from})
+				if err != nil {
+					return fmt.Errorf("reset from node %s failed: %w", from, err)
+				}
+				var resetResp struct {
+					ResetNodes []string `json:"resetNodes"`
+				}
+				_ = json.Unmarshal(data, &resetResp)
+				fmt.Printf("已重置 %d 个节点（含下游）：%v\n", len(resetResp.ResetNodes), resetResp.ResetNodes)
+				// --from + --no-run（无 --file）：仅重置不执行，直接返回
+				// （--no-run 带 --file 时继续走下方快照更新流程）
+				if noRun && file == "" {
+					fmt.Println("--no-run：仅重置，未执行（之后用 continue 触发重跑）")
+					return nil
+				}
 			}
 			if noRun && file == "" {
 				return fmt.Errorf("--no-run requires --file: 仅更新快照必须提供新 YAML")
@@ -374,6 +396,7 @@ func newExecutionContinueCmd() *cobra.Command {
 	cmd.Flags().StringVar(&file, "file", "", "new workflow YAML ('-' for stdin) to update the graph before continuing; successful nodes are skipped, failed/cancelled/unrun nodes (re)execute")
 	cmd.Flags().BoolVar(&follow, "follow", false, "follow the SSE log stream until the execution finishes")
 	cmd.Flags().BoolVar(&noRun, "no-run", false, "only update the execution snapshot (requires --file), do not run; continue later without --file to execute the new nodes")
+	cmd.Flags().StringVar(&from, "from", "", "reset the given node and all its downstream to un-executed before continuing (从指定节点开始重跑；叠加 --no-run 时仅重置不执行)")
 	return cmd
 }
 

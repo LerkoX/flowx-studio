@@ -498,6 +498,112 @@ func (s *WorkflowService) UpdateExecutionSnapshot(execID int64, yamlContent stri
 	return nil
 }
 
+// ResetExecutionFromNode 把指定节点及其全部下游重置为未执行态（不运行）：
+// 之后可 ContinueExecution（可带修改后的 YAML）从该节点开始重跑，上游节点
+// 输出继续复用。返回被重置的节点 ID 列表（BFS 序，含起点自身）。
+//
+// 状态检查与 continue 同款（仅终态可重置）；引擎负责图遍历与状态清理
+// （flowx Runtime.ResetFromNode），本层负责快照持久化、execution_nodes
+// 记录重置与 metadata 输出键清理。
+func (s *WorkflowService) ResetExecutionFromNode(execID int64, nodeID string) ([]string, error) {
+	if nodeID == "" {
+		return nil, fmt.Errorf("node id is required")
+	}
+	exec, err := s.GetExecution(execID)
+	if err != nil {
+		return nil, err
+	}
+	switch exec.Status {
+	case "running", "pending", "paused":
+		return nil, fmt.Errorf("execution %d is %s, cannot reset (paused executions use resume)", execID, exec.Status)
+	}
+	if exec.RuntimeYAML == nil || *exec.RuntimeYAML == "" {
+		return nil, fmt.Errorf("execution %d has no runtime snapshot (创建于快照功能上线前)，无法重置", execID)
+	}
+
+	metadataValues := s.executionMetadataValues(exec)
+	if err := s.runtime.LoadExecution(context.Background(), execID, *exec.RuntimeYAML, metadataValues); err != nil {
+		return nil, err
+	}
+	reset, err := s.runtime.ResetFromNode(context.Background(), execID, nodeID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 快照持久化：节点运行时状态已清，下次 LoadExecution/前端回放即未执行态
+	if snapshot, err := s.runtime.ExportExecutionConfig(execID); err == nil && snapshot != "" {
+		s.saveRuntimeSnapshot(execID, snapshot)
+	}
+
+	// DB 节点记录重置为 pending（输出/时间/错误清空）
+	if len(reset) > 0 {
+		placeholders := make([]string, len(reset))
+		args := make([]interface{}, 0, len(reset)+1)
+		args = append(args, execID)
+		for i, id := range reset {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		query := "UPDATE execution_nodes SET status = 'pending', started_at = NULL, completed_at = NULL, duration_ms = NULL, output = NULL, error = NULL WHERE execution_id = ? AND node_id IN (" +
+			strings.Join(placeholders, ",") + ")"
+		if _, err := s.db.Exec(query, args...); err != nil {
+			return nil, fmt.Errorf("reset node records: %w", err)
+		}
+	}
+
+	// metadata 中被重置节点的输出键（<nodeID>.<field>）清理：下游重跑时
+	// 模板绑定按新输出重新渲染，不残留旧值
+	s.pruneResetNodesMetadata(execID, reset)
+
+	s.eventBus.Publish(event.Event{
+		Type: "execution.updated",
+		Data: map[string]interface{}{
+			"execution_id": execID,
+			"workflow_id":  exec.WorkflowID,
+		},
+	})
+	s.auditRecord("reset_execution_from_node", fmt.Sprintf("%d", execID),
+		fmt.Sprintf("node=%s reset=%d", nodeID, len(reset)))
+	return reset, nil
+}
+
+// pruneResetNodesMetadata 从执行 metadata（DB 与内存缓存）删除被重置节点的
+// 输出键（<nodeID>.<field> 前缀匹配）
+func (s *WorkflowService) pruneResetNodesMetadata(execID int64, nodeIDs []string) {
+	if len(nodeIDs) == 0 {
+		return
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	prune := func(meta map[string]interface{}) {
+		for _, nodeID := range nodeIDs {
+			prefix := nodeID + "."
+			for k := range meta {
+				if strings.HasPrefix(k, prefix) {
+					delete(meta, k)
+				}
+			}
+		}
+	}
+	var existing sql.NullString
+	if err := s.db.Get(&existing, "SELECT metadata_json FROM executions WHERE id = ?", execID); err == nil && existing.Valid && existing.String != "" {
+		var snap map[string]interface{}
+		if err := json.Unmarshal([]byte(existing.String), &snap); err == nil {
+			if meta, _ := snap["metadata"].(map[string]interface{}); len(meta) > 0 {
+				prune(meta)
+				if raw, err := json.Marshal(snap); err == nil {
+					_, _ = s.db.Exec("UPDATE executions SET metadata_json = ? WHERE id = ?", string(raw), execID)
+				}
+			}
+		}
+	}
+	if cache, ok := s.metaCache[execID]; ok {
+		if meta, _ := cache["metadata"].(map[string]interface{}); meta != nil {
+			prune(meta)
+		}
+	}
+}
+
 // updateExecutionGraph 续跑/快照更新的公共部分：状态检查 → 读快照与历史 metadata →
 // LoadExecution 重建实例 → 有 yaml 时展开+校验+UpdateConfig 比对更新图 → 持久化新快照。
 func (s *WorkflowService) updateExecutionGraph(execID int64, yamlContent string) error {
@@ -1107,7 +1213,6 @@ type previewSource struct {
 // previewSourceTTL 来源映射过期（执行结束后的清扫兜底）
 const previewSourceTTL = 2 * time.Hour
 
-
 // UnsubscribeEvents 取消订阅事件
 func (s *WorkflowService) UnsubscribeEvents(ch chan event.Event) {
 	s.eventBus.Unsubscribe(ch)
@@ -1279,7 +1384,6 @@ func (s *WorkflowService) GetExecutionNodes(executionID int64) ([]model.Executio
 	}
 	return nodes, nil
 }
-
 
 // handleLogEntry 持久化运行时日志
 func (s *WorkflowService) handleLogEntry(entry logger.Entry) {
