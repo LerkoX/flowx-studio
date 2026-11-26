@@ -106,6 +106,7 @@ export default {
     widgetLoadFailed: '组件加载失败',
     widgetRetry: '重试',
     paramsPersistFailed: '参数保存失败：{{message}}',
+    graphParseFailed: '画布图解析失败：{{message}}',
     paramsConflict: '流水线已在其他页面或设备上被修改，已同步为最新版本；刚才的改动未保存，请重试',
     noWorkflowSelected: '未选择工作流',
     switchToHorizontal: '切换为横向布局',

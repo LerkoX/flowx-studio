@@ -106,6 +106,7 @@ export default {
     widgetLoadFailed: 'Widget failed to load',
     widgetRetry: 'Retry',
     paramsPersistFailed: 'Failed to save params: {{message}}',
+    graphParseFailed: 'Failed to parse workflow graph: {{message}}',
     paramsConflict: 'This workflow was modified in another page or device. Synced to the latest version; your last change was not saved, please retry.',
     noWorkflowSelected: 'No workflow selected',
     switchToHorizontal: 'Switch to horizontal layout',

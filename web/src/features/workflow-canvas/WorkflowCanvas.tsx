@@ -558,6 +558,9 @@ function WorkflowCanvasInner({
         setNodes([])
         setEdges([])
         setGraphGroups([])
+        // 图解析失败必须显性报错（此前只 console.error + 清空画布，
+        // 用户看到空白画布无任何提示，无法定位是 yaml 图语法问题）
+        toast.error(t('canvas.graphParseFailed', { message: err instanceof Error ? err.message : String(err) }))
       })
 
     return () => {
