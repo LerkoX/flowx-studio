@@ -124,9 +124,10 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   // 预览模式：内嵌 UI 不可交互，且不下发 onParamsChange（组件按契约进入只读）
   const interactive = nodeData.interactive !== false
   const uiWidth = nodeData.ui?.width || 260
-  // ui.height === 0：自适应高度——组件内容撑开节点外壳（不定高），此时跳过移动端等比缩放
+  // ui.height <= 0：自适应高度——组件内容撑开节点外壳（不定高），此时跳过移动端等比缩放。
+  // 注意哨兵值必须用 -1 而非 0：服务端 UI.Height 是 `json:"height,omitempty"`，0 会被丢弃
   const rawUiHeight = nodeData.ui?.height
-  const autoHeight = rawUiHeight === 0
+  const autoHeight = rawUiHeight != null && rawUiHeight <= 0
   const uiHeight = autoHeight ? 0 : (rawUiHeight || 120)
   const viewportWidth = useViewportWidth()
   // 移动端组件宽度按视口上限收窄（两侧留边距），仍跟随 ui.width 变化
