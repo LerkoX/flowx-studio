@@ -124,7 +124,10 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   // 预览模式：内嵌 UI 不可交互，且不下发 onParamsChange（组件按契约进入只读）
   const interactive = nodeData.interactive !== false
   const uiWidth = nodeData.ui?.width || 260
-  const uiHeight = nodeData.ui?.height || 120
+  // ui.height === 0：自适应高度——组件内容撑开节点外壳（不定高），此时跳过移动端等比缩放
+  const rawUiHeight = nodeData.ui?.height
+  const autoHeight = rawUiHeight === 0
+  const uiHeight = autoHeight ? 0 : (rawUiHeight || 120)
   const viewportWidth = useViewportWidth()
   // 移动端组件宽度按视口上限收窄（两侧留边距），仍跟随 ui.width 变化
   const mobileMaxWidth = Math.max(180, viewportWidth - 64)
@@ -520,7 +523,15 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
           <div
             className="mt-2 pt-2 border-t border-white/10"
           >
-            {widgetScale < 1 ? (
+            {autoHeight ? (
+              // 自适应高度：不定高、不缩放，组件内容直接撑开节点
+              <ModuleNodeWidget
+                url={buildWidgetUrl(nodeData.nodeDbId!, nodeData.ui!.entry, nodeData.nodeUpdatedAt)}
+                width={widgetWidth}
+                height={0}
+                widgetProps={widgetProps}
+              />
+            ) : widgetScale < 1 ? (
               // 移动端收窄：按原始尺寸挂载组件，再用 transform 等比缩小到节点宽度
               <div style={{ width: widgetWidth, height: widgetHeight, overflow: 'hidden' }}>
                 <div

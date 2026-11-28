@@ -98,6 +98,8 @@ interface ModuleNodeWidgetProps {
 
 const ModuleNodeWidget = memo(({ url, width, height, widgetProps }: ModuleNodeWidgetProps) => {
   const { t } = useTranslation()
+  // height<=0：自适应高度模式——容器不定高，由组件内容撑开（节点外壳随内容自适应）
+  const autoHeight = !height || height <= 0
   const containerRef = useRef<HTMLDivElement>(null)
   const handleRef = useRef<NodeWidgetHandle | null>(null)
   const propsRef = useRef(widgetProps)
@@ -208,12 +210,12 @@ const ModuleNodeWidget = memo(({ url, width, height, widgetProps }: ModuleNodeWi
   }
 
   return (
-    <div className="relative" style={{ width, height }}>
+    <div className="relative" style={autoHeight ? { width } : { width, height }}>
       <div
         ref={containerRef}
         // nodrag/nowheel：防止组件内的拖拽/滚轮被 React Flow 画布接管
         className="nodrag nowheel rounded-lg overflow-hidden"
-        style={{ width, height }}
+        style={autoHeight ? { width, height: 'auto', minHeight: 40 } : { width, height }}
         onClick={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
       />
