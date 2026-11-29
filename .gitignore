@@ -35,3 +35,4 @@ package-lock.json
 
 # Temp files
 .tmp/
+.pi-vibe/
