@@ -1,13 +1,12 @@
 import { useState, useEffect, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { Search, Plus, Tag, Code, Container, Filter, X, ChevronDown, ChevronUp } from 'lucide-react'
+import { Search, Tag, Code, Container, Filter, X, ChevronDown, ChevronUp } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useNodeStore } from '@/stores/nodeStore'
-import { importNode, getNode } from '@/services/nodeService'
+import { getNode } from '@/services/nodeService'
 import { useConfirm } from '@/hooks/useConfirm'
 import { toast } from '@/stores/toastStore'
 import NodeCard from '@/features/node-manager/NodeCard'
-import NodeImportModal from '@/features/node-manager/NodeImportModal'
 import NodeDetailModal from '@/features/node-manager/NodeDetailModal'
 import NodeTestPanel from '@/features/node-manager/NodeTestPanel'
 import Select from '@/components/Select'
@@ -21,17 +20,13 @@ export default function NodeManagerPage() {
   const selectedTags = useNodeStore((s) => s.selectedTags)
   const selectedLanguage = useNodeStore((s) => s.selectedLanguage)
   const selectedNodeType = useNodeStore((s) => s.selectedNodeType)
-  const isAdding = useNodeStore((s) => s.isAdding)
   // nodes 切片变化时重渲染，getFilteredNodes/getAllTags/getAllLanguages 在渲染期读取最新值
   useNodeStore((s) => s.nodes)
   const setSearchQuery = useNodeStore((s) => s.setSearchQuery)
   const setSelectedTags = useNodeStore((s) => s.setSelectedTags)
   const setSelectedLanguage = useNodeStore((s) => s.setSelectedLanguage)
   const setSelectedNodeType = useNodeStore((s) => s.setSelectedNodeType)
-  const addNode = useNodeStore((s) => s.addNode)
   const deleteNode = useNodeStore((s) => s.deleteNode)
-  const setIsAdding = useNodeStore((s) => s.setIsAdding)
-  const setAddError = useNodeStore((s) => s.setAddError)
   const getFilteredNodes = useNodeStore((s) => s.getFilteredNodes)
   const getAllTags = useNodeStore((s) => s.getAllTags)
   const getAllLanguages = useNodeStore((s) => s.getAllLanguages)
@@ -43,7 +38,6 @@ export default function NodeManagerPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const [showImportModal, setShowImportModal] = useState(false)
   const [selectedNode, setSelectedNode] = useState<NodeDefinition | null>(null)
   const [showDetailModal, setShowDetailModal] = useState(false)
   const [detailLoading, setDetailLoading] = useState(false)
@@ -73,31 +67,6 @@ export default function NodeManagerPage() {
   const visibleTags = tagsExpanded
     ? (tagQuery ? allTags.filter((tag) => tag.toLowerCase().includes(tagQuery)) : allTags)
     : selectedTags
-
-  const handleAddNode = async (data: { type: 'git' | 'folder'; url: string }) => {
-    setIsAdding(true)
-    setAddError(null)
-
-    try {
-      const response = await importNode({
-        source_type: data.type,
-        source_url: data.type === 'git' ? data.url : undefined,
-        source_path: data.type === 'folder' ? data.url : undefined,
-      })
-
-      if (response.code === 200 && response.data) {
-        const newNode = { ...response.data, id: String(response.data.id) }
-        addNode(newNode as NodeDefinition)
-        setShowImportModal(false)
-      } else {
-        setAddError(response.message || t('node.importFailed'))
-      }
-    } catch (err) {
-      setAddError(err instanceof Error ? err.message : t('node.importFailed'))
-    } finally {
-      setIsAdding(false)
-    }
-  }
 
   const handleViewNode = (node: NodeDefinition) => {
     // 先用列表数据打开弹窗（package 字段列表接口不回传），再拉详情补全
@@ -167,17 +136,6 @@ export default function NodeManagerPage() {
             <h1 className="text-white/90 font-semibold text-lg">{t('node.managerTitle')}</h1>
             <p className="text-white/40 text-xs mt-1">{t('node.managerSubtitle')}</p>
           </div>
-          <button
-            onClick={() => setShowImportModal(true)}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl
-                     bg-gradient-to-br from-indigo-500 to-purple-500
-                     text-on-accent text-sm font-medium
-                     hover:shadow-lg hover:shadow-indigo-500/30
-                     transition-all"
-          >
-            <Plus size={16} />
-            {t('node.addNode')}
-          </button>
         </div>
 
         {/* 搜索和筛选 */}
@@ -355,14 +313,6 @@ export default function NodeManagerPage() {
           </>
         )}
       </div>
-
-      {/* 添加节点弹窗 */}
-      <NodeImportModal
-        isOpen={showImportModal}
-        onClose={() => setShowImportModal(false)}
-        onAdd={handleAddNode}
-        isAdding={isAdding}
-      />
 
       {/* 节点详情弹窗 */}
       <NodeDetailModal

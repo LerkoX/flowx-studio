@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import type { NodeDefinition } from '@/types/node'
-import { getNodes, createNode, deleteNode } from '@/services/nodeService'
+import { getNodes, deleteNode } from '@/services/nodeService'
 
 interface NodeState {
   nodes: NodeDefinition[]
@@ -8,8 +8,6 @@ interface NodeState {
   selectedTags: string[]
   selectedLanguage: string | null
   selectedNodeType: 'all' | 'code' | 'image'
-  isAdding: boolean
-  addError: string | null
   isLoading: boolean
 
   // Actions
@@ -17,12 +15,8 @@ interface NodeState {
   setSelectedTags: (tags: string[]) => void
   setSelectedLanguage: (lang: string | null) => void
   setSelectedNodeType: (type: 'all' | 'code' | 'image') => void
-  addNode: (node: NodeDefinition) => void
   removeNode: (nodeId: string) => void
-  setIsAdding: (adding: boolean) => void
-  setAddError: (error: string | null) => void
   loadNodes: () => Promise<void>
-  createNode: (node: Omit<NodeDefinition, 'id' | 'createdAt' | 'updatedAt'>) => Promise<void>
   deleteNode: (nodeId: string) => Promise<void>
 
   // Filtered nodes
@@ -37,8 +31,6 @@ export const useNodeStore = create<NodeState>((set, get) => ({
   selectedTags: [],
   selectedLanguage: null,
   selectedNodeType: 'all',
-  isAdding: false,
-  addError: null,
   isLoading: false,
 
   setSearchQuery: (query) => set({ searchQuery: query }),
@@ -49,19 +41,9 @@ export const useNodeStore = create<NodeState>((set, get) => ({
 
   setSelectedNodeType: (type) => set({ selectedNodeType: type }),
 
-  addNode: (node) => set((state) => ({
-    nodes: [...state.nodes, node],
-    isAdding: false,
-    addError: null,
-  })),
-
   removeNode: (nodeId) => set((state) => ({
     nodes: state.nodes.filter((n) => n.id !== nodeId),
   })),
-
-  setIsAdding: (adding) => set({ isAdding: adding }),
-
-  setAddError: (error) => set({ addError: error }),
 
   loadNodes: async () => {
     set({ isLoading: true })
@@ -84,39 +66,17 @@ export const useNodeStore = create<NodeState>((set, get) => ({
         id: String(item.id),
       }))
       set({ nodes, isLoading: false })
-    } catch (error) {
-      set({ isLoading: false, addError: error instanceof Error ? error.message : 'Failed to load nodes' })
-    }
-  },
-
-  createNode: async (node) => {
-    set({ isAdding: true, addError: null })
-    try {
-      const response = await createNode(node)
-      if (response.code === 200 && response.data) {
-        const newNode = { ...response.data, id: String(response.data.id) }
-        set((state) => ({
-          nodes: [...state.nodes, newNode],
-          isAdding: false,
-        }))
-      }
-    } catch (error) {
-      set({
-        isAdding: false,
-        addError: error instanceof Error ? error.message : 'Failed to create node',
-      })
+    } catch {
+      set({ isLoading: false })
     }
   },
 
   deleteNode: async (nodeId) => {
-    try {
-      await deleteNode(nodeId)
-      set((state) => ({
-        nodes: state.nodes.filter((n) => n.id !== nodeId),
-      }))
-    } catch (error) {
-      set({ addError: error instanceof Error ? error.message : 'Failed to delete node' })
-    }
+    // 删除失败直接抛出，由页面层 toast 展示错误
+    await deleteNode(nodeId)
+    set((state) => ({
+      nodes: state.nodes.filter((n) => n.id !== nodeId),
+    }))
   },
 
   getFilteredNodes: () => {
