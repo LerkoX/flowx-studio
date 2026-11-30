@@ -127,7 +127,8 @@ export default function GroupFrames({ groups }: { groups: ParsedGroup[] }) {
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
                 color: `rgba(${f.color}, 0.95)`,
-                background: 'rgba(10, 12, 24, 0.9)',
+                // 底色走主题变量：浅色画布上不再是悬浮深黑块（与节点卡片同底）
+                background: 'var(--node-surface)',
                 border: `1px solid rgba(${f.color}, 0.4)`,
                 borderRadius: 999,
                 whiteSpace: 'nowrap',

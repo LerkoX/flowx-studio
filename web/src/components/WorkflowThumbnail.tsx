@@ -299,7 +299,7 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
     <div
       ref={containerRef}
       className={cn(
-        'relative overflow-hidden rounded-lg bg-black/20 border border-white/5',
+        'relative overflow-hidden rounded-lg bg-[var(--bg-panel)] border border-white/5',
         className
       )}
     >
@@ -405,8 +405,8 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
                 cx={n.x + 9}
                 cy={n.y + 9}
                 r={8}
-                fill="rgba(255,255,255,0.12)"
-                stroke="rgba(255,255,255,0.25)"
+                fill="var(--bg-card)"
+                stroke="var(--border-subtle)"
                 strokeWidth={1.5}
                 vectorEffect="non-scaling-stroke"
               />
@@ -419,16 +419,16 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
                   height={NODE_H}
                   rx={16}
                   fill="var(--node-surface)"
-                  stroke="rgba(255,255,255,0.12)"
+                  stroke="var(--border-subtle)"
                   strokeWidth={1.5}
                   vectorEffect="non-scaling-stroke"
                 />
-                <circle cx={n.x + 20} cy={n.y + NODE_H / 2} r={5} fill="#94a3b8" />
+                <circle cx={n.x + 20} cy={n.y + NODE_H / 2} r={5} fill="var(--status-idle)" />
                 <text
                   x={n.x + 34}
                   y={n.y + NODE_H / 2 + 6}
                   fontSize={17}
-                  fill="rgba(255,255,255,0.85)"
+                  fill="var(--text-primary)"
                 >
                   {n.label}
                 </text>
@@ -453,8 +453,8 @@ function WorkflowThumbnail({ yamlConfig, className }: WorkflowThumbnailProps) {
                 btn.onClick()
               }}
               className="w-7 h-7 flex items-center justify-center rounded-md
-                         bg-black/40 border border-white/15 text-white/60
-                         hover:text-white hover:bg-black/60 transition-colors"
+                         bg-[var(--node-surface)] border border-white/15 text-white/60
+                         hover:text-white hover:bg-white/10 transition-colors"
               title={btn.title}
             >
               {btn.icon}

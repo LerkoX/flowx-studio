@@ -51,7 +51,7 @@ export interface NodeWidgetProps {
       Studio 中转拉帧后随 SSE 进度事件下发 url；瞬态（node_complete 清除、
       回放态缺省），需判空；预览 UI 由组件自行渲染，<img src=url> 直出 */
   preview?: { url: string; progress?: number }
-  theme: 'dark'
+  theme: 'dark' | 'light'
   locale: string
 }
 

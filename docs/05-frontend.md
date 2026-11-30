@@ -542,7 +542,7 @@ Mermaid `stateDiagram-v2` 中的 `[*]` 渲染为圆形 Start / End 节点（`com
 管理应用级 UI 状态：
 
 - `sidebarCollapsed`：侧边栏折叠状态（布尔值，默认 false；桌面端实际由 Sidebar 内部 hover 状态控制）
-- `theme`：当前主题（固定为 'dark'）
+- `theme`：当前主题（'dark' | 'light' | 'system'，经 `<html data-theme>` 生效；system 跟随系统偏好）
 - `paramsPanelCollapsed`：画布页右侧参数面板收起状态
 - `mobileParamsOpen`：移动端底部抽屉打开状态
 - `mobileSidebarOpen`：移动端侧边栏抽屉打开状态

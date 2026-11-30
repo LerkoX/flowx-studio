@@ -1278,14 +1278,15 @@ function WorkflowCanvasInner({
                      ${isMobile ? '!mb-14 !mr-2' : ''}`}
           style={{ width: isMobile ? 144 : 200, height: isMobile ? 104 : 150 }}
           nodeColor={(node) => {
+            // 状态色走 CSS 变量：浅色主题下自动加深（与 index.css --status-* 浅色变体同源）
             const colors: Record<string, string> = {
-              idle: '#94a3b8',
-              running: '#22d3ee',
-              success: '#34d399',
-              failed: '#fb7185',
+              idle: 'var(--status-idle)',
+              running: 'var(--status-running)',
+              success: 'var(--status-success)',
+              failed: 'var(--status-error)',
               skipped: '#64748b',
             }
-            return colors[node.data?.status as string] || '#94a3b8'
+            return colors[node.data?.status as string] || 'var(--status-idle)'
           }}
           maskColor="var(--minimap-mask)"
           maskStrokeColor="rgba(34,211,238,0.85)"

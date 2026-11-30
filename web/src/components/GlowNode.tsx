@@ -95,12 +95,23 @@ const statusConfig = {
   skipped: { color: '#64748b', glow: 'none' },
 }
 
+// 浅色主题状态色板（深色值在浅灰节点面上对比度不足）：色值加深，与 index.css
+// --status-* 浅色变体同族。组件已订阅主题（下方 useSettingsStore），切换时会重渲染
+const statusColorsLight: Record<keyof typeof statusConfig, string> = {
+  idle: '#64748b',
+  running: '#0891b2',
+  success: '#059669',
+  failed: '#e11d48',
+  skipped: '#64748b',
+}
+
 // 执行器徽章配色：docker 蓝 / local 灰；降级、匿名实例等带 warning 的用琥珀色提醒
-const executorBadgeColor = (info: NodeExecutorInfo): string => {
-  if (info.warning) return '#fbbf24'
-  if (info.type === 'docker') return '#38bdf8'
-  if (info.type === 'local') return '#94a3b8'
-  return '#a78bfa'
+// 双份色板：浅色主题下加深保证浅底可读性
+const executorBadgeColor = (info: NodeExecutorInfo, isLight: boolean): string => {
+  if (info.warning) return isLight ? '#d97706' : '#fbbf24'
+  if (info.type === 'docker') return isLight ? '#0284c7' : '#38bdf8'
+  if (info.type === 'local') return isLight ? '#64748b' : '#94a3b8'
+  return isLight ? '#7c3aed' : '#a78bfa'
 }
 
 const GlowNode = memo(({ data, selected }: NodeProps) => {
@@ -111,7 +122,11 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   const status = (
     nodeData.status && nodeData.status in statusConfig ? nodeData.status : 'idle'
   ) as NodeWidgetStatus
-  const config = statusConfig[status]
+  // 状态色按主题取双份色板（组件订阅主题，切换时重渲染）
+  const isLight = getCurrentTheme() === 'light'
+  const config = isLight
+    ? { ...statusConfig[status], color: statusColorsLight[status] }
+    : statusConfig[status]
   const isMobile = useIsMobile()
   const overviewMode = useCanvasOverview(isMobile)
   const overviewTitleScale = useOverviewTitleScale(isMobile)
@@ -396,7 +411,10 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                         maxWidth: `${100 / overviewTitleScale}%`,
                         transform: `scale(${overviewTitleScale})`,
                         transformOrigin: 'left top',
-                        textShadow: '0 1px 6px rgba(0, 0, 0, 0.85)',
+                        // 阴影随主题翻转：浅色下深色文字压黑色阴影会发糊，改用白色晕
+                        textShadow: isLight
+                          ? '0 1px 4px rgba(255, 255, 255, 0.7)'
+                          : '0 1px 6px rgba(0, 0, 0, 0.85)',
                       }
                     : undefined
                 }
@@ -424,7 +442,10 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                         maxWidth: `${100 / overviewTitleScale}%`,
                         transform: `scale(${overviewTitleScale})`,
                         transformOrigin: 'left top',
-                        textShadow: '0 1px 6px rgba(0, 0, 0, 0.85)',
+                        // 阴影随主题翻转：浅色下深色文字压黑色阴影会发糊，改用白色晕
+                        textShadow: isLight
+                          ? '0 1px 4px rgba(255, 255, 255, 0.7)'
+                          : '0 1px 6px rgba(0, 0, 0, 0.85)',
                       }
                     : undefined
                 }
@@ -465,9 +486,9 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                   className={`px-1.5 py-0.5 rounded-full border max-w-[140px] truncate
                               ${isMobile ? 'text-[10px]' : 'text-[11px]'}`}
                   style={{
-                    color: executorBadgeColor(executor),
-                    borderColor: `${executorBadgeColor(executor)}40`,
-                    background: `${executorBadgeColor(executor)}12`,
+                    color: executorBadgeColor(executor, isLight),
+                    borderColor: `${executorBadgeColor(executor, isLight)}40`,
+                    background: `${executorBadgeColor(executor, isLight)}12`,
                   }}
                   title={executorTooltip}
                 >
@@ -483,7 +504,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
               {outputIncomplete && (
                 <span
                   className={`px-1.5 py-0.5 rounded-full border border-amber-400/40 bg-amber-400/10
-                              text-amber-300 ${isMobile ? 'text-[10px]' : 'text-[11px]'}`}
+                              text-[var(--warn-text)] ${isMobile ? 'text-[10px]' : 'text-[11px]'}`}
                   title={outputIncompleteTooltip}
                 >
                   ⚠ {t('canvas.outputIncomplete')}

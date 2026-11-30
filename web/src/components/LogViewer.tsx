@@ -346,7 +346,7 @@ const LogLine = memo(function LogLine({
           <summary className="text-[10px] text-white/40 cursor-pointer hover:text-white/60 select-none">
             {t('logs.outputContent')}
           </summary>
-          <pre className="mt-1 p-2 rounded bg-black/30 text-[11px] leading-relaxed
+          <pre className="mt-1 p-2 rounded bg-white/5 text-[11px] leading-relaxed
                           text-white/70 whitespace-pre-wrap break-all">
             {log.output}
           </pre>

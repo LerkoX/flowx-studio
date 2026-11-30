@@ -85,9 +85,9 @@ const GradientEdge = memo(({
   const isTraversed = edgeData.traversed === true
   const label = typeof edgeData.label === 'string' ? edgeData.label : undefined
 
-  const idleColor = 'rgba(255,255,255,0.32)'
-  const traversedColor = 'rgba(52,211,153,0.72)'
-  const failedColor = 'rgba(251,113,133,0.88)'
+  const idleColor = 'var(--edge-idle)'
+  const traversedColor = 'var(--edge-traversed)'
+  const failedColor = 'var(--edge-failed)'
   const stroke = isFailed
     ? failedColor
     : isAnimated
@@ -96,12 +96,12 @@ const GradientEdge = memo(({
         ? traversedColor
         : idleColor
   const arrowFill = isFailed
-    ? 'rgba(251,113,133,0.9)'
+    ? 'var(--edge-failed)'
     : isAnimated
       ? '#a855f7'
       : isTraversed
-        ? 'rgba(52,211,153,0.8)'
-        : 'rgba(255,255,255,0.55)'
+        ? 'var(--edge-traversed)'
+        : 'var(--edge-idle-arrow)'
 
   const strokeWidth = isFailed
     ? 5
@@ -189,7 +189,7 @@ const GradientEdge = memo(({
             }}
             className="absolute flex items-center gap-1 px-2 py-0.5 rounded-full
               bg-amber-400/10 border border-amber-400/40
-              text-amber-300 text-[10px] font-mono whitespace-nowrap
+              text-[var(--warn-text)] text-[10px] font-mono whitespace-nowrap
               max-w-[180px] overflow-hidden text-ellipsis
               shadow-[0_0_8px_rgba(251,191,36,0.25)] pointer-events-auto"
           >

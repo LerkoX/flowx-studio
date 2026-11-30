@@ -215,12 +215,12 @@ function ParamField({
               {param.key}
             </span>
             {isModified && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/20">
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/15 text-[var(--warn-text)] border border-amber-500/20">
                 {t('canvas.modified')}
               </span>
             )}
             {isCurrentValueDifferent && !isModified && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-400 border border-cyan-500/20">
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-cyan-500/15 text-[var(--info-text)] border border-cyan-500/20">
                 {t('canvas.editing')}
               </span>
             )}
@@ -323,7 +323,7 @@ function AutoResizeTextarea({
             // fixed 会相对该容器定位，必须 portal 出去才是真全屏
             <div
               className="fixed inset-0 z-[10000] flex flex-col
-                         bg-[#06080f]/[0.97] backdrop-blur-sm px-3
+                         bg-panel/[0.97] backdrop-blur-sm px-3
                          pt-[calc(10px+env(safe-area-inset-top))] pb-[calc(10px+env(safe-area-inset-bottom))]"
             >
               <div className="flex items-center gap-2 pb-2">
@@ -513,12 +513,12 @@ function StaticMetadataPanel({ workflow }: { workflow: Workflow | null }) {
 function StatusBadge({ status }: { status: string }) {
   const normalized = status.toLowerCase()
   const colors: Record<string, string> = {
-    success: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/20',
-    failed: 'bg-rose-500/15 text-rose-400 border-rose-500/20',
-    running: 'bg-cyan-500/15 text-cyan-400 border-cyan-500/20',
+    success: 'bg-emerald-500/15 text-[var(--status-success)] border-emerald-500/20',
+    failed: 'bg-rose-500/15 text-[var(--status-error)] border-rose-500/20',
+    running: 'bg-cyan-500/15 text-[var(--status-running)] border-cyan-500/20',
     paused: 'bg-violet-500/15 text-violet-400 border-violet-500/20',
-    pending: 'bg-amber-500/15 text-amber-400 border-amber-500/20',
-    cancelled: 'bg-slate-500/15 text-slate-400 border-slate-500/20',
+    pending: 'bg-amber-500/15 text-[var(--warn-text)] border-amber-500/20',
+    cancelled: 'bg-slate-500/15 text-[var(--status-idle)] border-slate-500/20',
   }
   return (
     <span
@@ -605,7 +605,7 @@ function YamlTabView({ yamlConfig }: { yamlConfig?: string }) {
       {isRuntime && selectedExecution && (
         <div className="flex items-center gap-2 px-1">
           <span className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full
-                           bg-cyan-500/15 text-cyan-300 border border-cyan-500/25">
+                           bg-cyan-500/15 text-[var(--info-text)] border border-cyan-500/25">
             <Zap className="w-3 h-3" />
             {t('canvas.runtimeYaml', { id: selectedExecution.id })}
           </span>

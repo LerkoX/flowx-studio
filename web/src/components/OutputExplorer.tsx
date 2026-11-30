@@ -146,7 +146,7 @@ export default function OutputExplorer({ outputs, compact = false }: OutputExplo
               >
                 <div
                   className="pointer-events-auto w-full max-w-2xl max-h-[70vh] flex flex-col
-                             rounded-2xl bg-[#14161c] border border-white/10 shadow-2xl"
+                             rounded-2xl bg-panel border border-white/10 shadow-2xl"
                 >
                   {/* 标题栏 */}
                   <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-white/10">

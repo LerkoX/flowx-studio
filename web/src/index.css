@@ -48,6 +48,16 @@
      backdrop-filter 与运行中的发光动画同处一个 backdrop root，Chromium
      每帧重新采样失败时会整块回退成白色，表现为「画布全白闪动」。 */
   --node-surface: rgba(44, 49, 74, 0.96);
+
+  /* 连线（SVG 内联色经 CSS 变量随主题翻转） */
+  --edge-idle: rgba(255, 255, 255, 0.32);
+  --edge-idle-arrow: rgba(255, 255, 255, 0.55);
+  --edge-traversed: rgba(52, 211, 153, 0.72);
+  --edge-failed: rgba(251, 113, 133, 0.88);
+
+  /* 琥珀/青色语义文字（浅底需加深保证对比度） */
+  --warn-text: #fcd34d;
+  --info-text: #22d3ee;
 }
 
 :root[data-theme='light'] {
@@ -84,6 +94,16 @@
 
   /* 浅色主题下「深色 8% 叠浅色画布」的等效实色（同样不含 backdrop-filter） */
   --node-surface: rgba(229, 232, 235, 0.96);
+
+  /* 连线：浅底加深（emerald-600 / rose-600） */
+  --edge-idle: rgba(15, 23, 42, 0.3);
+  --edge-idle-arrow: rgba(15, 23, 42, 0.5);
+  --edge-traversed: rgba(5, 150, 105, 0.75);
+  --edge-failed: rgba(225, 29, 72, 0.85);
+
+  /* 琥珀/青色语义文字：amber-700 / cyan-700 */
+  --warn-text: #b45309;
+  --info-text: #0e7490;
 }
 
 @layer base {

@@ -309,13 +309,13 @@ export default function NodeTestPanel({ node, isOpen, onClose }: NodeTestPanelPr
                     <GlassPanel className="p-3">
                       <h4 className="text-white/60 text-xs font-medium mb-2">{t('node.stdout')}</h4>
                       {result.stdout && (
-                        <pre className="text-emerald-400 text-xs font-mono bg-black/30 rounded-lg p-3 
+                        <pre className="text-emerald-400 text-xs font-mono bg-white/5 rounded-lg p-3 
                                       overflow-x-auto whitespace-pre-wrap">
                           {result.stdout}
                         </pre>
                       )}
                       {result.stderr && (
-                        <pre className="text-rose-400 text-xs font-mono bg-black/30 rounded-lg p-3 mt-2
+                        <pre className="text-rose-400 text-xs font-mono bg-white/5 rounded-lg p-3 mt-2
                                       overflow-x-auto whitespace-pre-wrap">
                           {result.stderr}
                         </pre>
@@ -335,7 +335,7 @@ export default function NodeTestPanel({ node, isOpen, onClose }: NodeTestPanelPr
                   {result.logs && (
                     <GlassPanel className="p-3">
                       <h4 className="text-white/60 text-xs font-medium mb-2">{t('node.execLogs')}</h4>
-                      <pre className="text-white/50 text-xs font-mono bg-black/30 rounded-lg p-3 
+                      <pre className="text-white/50 text-xs font-mono bg-white/5 rounded-lg p-3 
                                     overflow-x-auto whitespace-pre-wrap max-h-60 overflow-y-auto">
                         {result.logs}
                       </pre>

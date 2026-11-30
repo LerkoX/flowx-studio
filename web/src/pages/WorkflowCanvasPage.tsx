@@ -233,7 +233,7 @@ export default function WorkflowCanvasPage() {
       onClick={handlePauseResume}
       disabled={pausePending}
       className="flex items-center justify-center w-7 h-7 rounded-md flex-shrink-0
-                 text-amber-300 hover:bg-amber-400/15
+                 text-[var(--warn-text)] hover:bg-amber-400/15
                  disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
       title={isPaused ? t('canvas.resumeExecution') : t('canvas.pauseExecution')}
     >
