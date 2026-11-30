@@ -4,7 +4,7 @@ import { motion } from 'framer-motion'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
 import { ChevronDown, ChevronUp } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { useIsMobile, useViewportWidth } from '@/hooks/useMediaQuery'
+import { useIsMobile } from '@/hooks/useMediaQuery'
 import { useExecutionStore } from '@/stores/executionStore'
 import { useWorkflowStore } from '@/stores/workflowStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -149,13 +149,9 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   const rawUiHeight = nodeData.ui?.height
   const autoHeight = rawUiHeight != null && rawUiHeight <= 0
   const uiHeight = autoHeight ? 0 : (rawUiHeight || 120)
-  const viewportWidth = useViewportWidth()
-  // 移动端组件宽度按视口上限收窄（两侧留边距），仍跟随 ui.width 变化
-  const mobileMaxWidth = Math.max(180, viewportWidth - 64)
-  const widgetWidth = isMobile ? Math.min(uiWidth, mobileMaxWidth) : uiWidth
-  // 宽度被收窄时等比缩放组件，保证 UI 完整可见且宽高比不变
-  const widgetScale = widgetWidth / uiWidth
-  const widgetHeight = Math.round(uiHeight * widgetScale)
+  // 组件宽度 PC/手机同策略：恒按 ui.width 原宽渲染、不缩放；
+  // 超宽组件在手机上超出视口，靠画布双指缩放/拖动查看（与 PC 体验一致）
+  const widgetWidth = uiWidth
 
   // 收缩状态：桌面端默认展开；移动端默认收起（ui.collapsed === false 的组件除外）。
   // 节点头部 chevron 单独切换为本地覆盖；顶栏「一键收缩/展开」经全局 tick 信号
@@ -558,25 +554,6 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                 height={0}
                 widgetProps={widgetProps}
               />
-            ) : widgetScale < 1 ? (
-              // 移动端收窄：按原始尺寸挂载组件，再用 transform 等比缩小到节点宽度
-              <div style={{ width: widgetWidth, height: widgetHeight, overflow: 'hidden' }}>
-                <div
-                  style={{
-                    width: uiWidth,
-                    height: uiHeight,
-                    transform: `scale(${widgetScale})`,
-                    transformOrigin: 'top left',
-                  }}
-                >
-                  <ModuleNodeWidget
-                    url={buildWidgetUrl(nodeData.nodeDbId!, nodeData.ui!.entry, nodeData.nodeUpdatedAt)}
-                    width={uiWidth}
-                    height={uiHeight}
-                    widgetProps={widgetProps}
-                  />
-                </div>
-              </div>
             ) : (
               <ModuleNodeWidget
                 url={buildWidgetUrl(nodeData.nodeDbId!, nodeData.ui!.entry, nodeData.nodeUpdatedAt)}
