@@ -96,7 +96,7 @@ func parseEdgeLine(line string) (graphEdge, bool) {
 	if idx < 0 {
 		return graphEdge{}, false
 	}
-	source := stripInlineNodeDef(strings.TrimSpace(trimmed[:idx]))
+	source := stripNodeID(strings.TrimSpace(trimmed[:idx]))
 	rest := strings.TrimSpace(trimmed[idx+3:])
 	// flowchart 管道标签：-->|label| B，标签剥离后丢弃（add-edge 重写时不保留）
 	if strings.HasPrefix(rest, "|") {
@@ -111,11 +111,23 @@ func parseEdgeLine(line string) (graphEdge, bool) {
 		target = strings.TrimSpace(rest[:ci])
 		suffix = rest[ci:]
 	}
-	target = stripInlineNodeDef(target)
+	target = stripNodeID(target)
 	if source == "" || target == "" {
 		return graphEdge{}, false
 	}
 	return graphEdge{source: source, target: target, suffix: suffix}, true
+}
+
+// terminalStateID 是 mermaid 终态标记（初态/终态同形）
+const terminalStateID = "[*]"
+
+// stripNodeID 同 stripInlineNodeDef，但保留终态标记 [*]
+// （stripInlineNodeDef 会把 "[*]" 在 '[' 处截断成空串，导致终态边不被识别）
+func stripNodeID(id string) string {
+	if strings.TrimSpace(id) == terminalStateID {
+		return terminalStateID
+	}
+	return stripInlineNodeDef(id)
 }
 
 // stripInlineNodeDef 去掉 flowchart 行内节点定义的括号部分：A[文本] → A
@@ -134,6 +146,53 @@ func graphIndent(lines []string) string {
 		}
 	}
 	return "  "
+}
+
+// rewireAfterGraph 实现 add-node --after 的图接线规则：
+//
+//	a. 锚点有指向终态 [*] 的出边 → 删除该边，新增 after --> id 与 id --> [*]；
+//	b. 锚点无任何出边、且图中存在 [*] → 新增 after --> id 与 id --> [*]；
+//	c. 锚点有其他真实出边（非终态）→ 原边保持不动，只追加 after --> id；
+//	d. 幂等：目标边已存在时不重复添加。
+//
+// 返回新行列表与 warnNoOutgoing（锚点无出边且图中无终态，仅追加了单边）。
+func rewireAfterGraph(lines []string, indent, after, id string) ([]string, bool) {
+	var out []string
+	hasTerminalEdge := false // after --> [*]
+	hasRealOutgoing := false // after --> 非终态节点
+	graphHasTerminal := false
+	edgeAfterToNew := false
+	edgeNewToTerminal := false
+	for _, l := range lines {
+		e, ok := parseEdgeLine(l)
+		if ok {
+			if e.source == terminalStateID || e.target == terminalStateID {
+				graphHasTerminal = true
+			}
+			switch {
+			case e.source == after && e.target == id:
+				edgeAfterToNew = true
+			case e.source == id && e.target == terminalStateID:
+				edgeNewToTerminal = true
+			case e.source == after && e.target == terminalStateID:
+				hasTerminalEdge = true
+				continue // 终态边移除，改由新节点承接
+			case e.source == after:
+				hasRealOutgoing = true
+			}
+		}
+		out = append(out, l)
+	}
+	if !edgeAfterToNew {
+		out = append(out, indent+after+" --> "+id)
+	}
+	// 情形 a（锚点原连终态）或情形 b（锚点是链尾且图有终态）都需要把终态挂到新节点上
+	needTerminal := hasTerminalEdge || (!hasRealOutgoing && graphHasTerminal)
+	if needTerminal && !edgeNewToTerminal {
+		out = append(out, indent+id+" --> "+terminalStateID)
+	}
+	warn := !hasTerminalEdge && !hasRealOutgoing && !graphHasTerminal
+	return out, warn
 }
 
 // ---------- 子命令 ----------
@@ -223,8 +282,9 @@ func newYAMLGetCmd() *cobra.Command {
 }
 
 // newYAMLAddNodeCmd 追加编写态节点（config.nodeRef + params），--after 自动接线：
-// 将锚点的每条出边 A --> X 改写为 A --> N 与 N --> X（label 保留在 N --> X 上），
-// 锚点无出边时追加 A --> N；不带 --after 时仅加节点（Graph 无边，提示用 add-edge）
+// 追加 after --> N；锚点原连终态 [*] 时终态边改挂到新节点（A --> [*] 变为
+// A --> N、N --> [*]）；锚点无出边且图中有 [*] 时同样补 N --> [*]；
+// 锚点的其他真实出边保持不动；不带 --after 时仅加节点（Graph 无边，提示用 add-edge）
 func newYAMLAddNodeCmd() *cobra.Command {
 	var id, ref, name, after, executor string
 	var params []string
@@ -282,23 +342,9 @@ func newYAMLAddNodeCmd() *cobra.Command {
 					return err
 				}
 				lines := strings.Split(strings.TrimRight(g, "\n"), "\n")
-				indent := graphIndent(lines)
-				var out []string
-				targets := []graphEdge{}
-				for _, l := range lines {
-					e, ok := parseEdgeLine(l)
-					if ok && e.source == after {
-						targets = append(targets, e)
-						continue // 原出边移除，改由新节点承接
-					}
-					out = append(out, l)
-				}
-				out = append(out, indent+after+" --> "+id)
-				if len(targets) == 0 {
+				out, warnNoOutgoing := rewireAfterGraph(lines, graphIndent(lines), after, id)
+				if warnNoOutgoing {
 					fmt.Fprintf(os.Stderr, "warning: %s has no outgoing edge; appended %q --> %q only\n", after, after, id)
-				}
-				for _, t := range targets {
-					out = append(out, indent+id+" --> "+t.target+t.suffix)
 				}
 				doc["Graph"] = strings.Join(out, "\n") + "\n"
 			} else {
@@ -317,7 +363,7 @@ func newYAMLAddNodeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&name, "name", "", "display name (may be non-ASCII)")
 	cmd.Flags().StringVar(&executor, "executor", "", "executor selection for the new node, e.g. local / docker / <instance-ref>")
 	cmd.Flags().StringArrayVar(&params, "param", nil, "node param binding, key=value, repeatable; values may be constants or {{ NodeId.field }} / {{ Param.key }} templates")
-	cmd.Flags().StringVar(&after, "after", "", "anchor node ID: rewire its outgoing edges through the new node (A --> X becomes A --> N --> X)")
+	cmd.Flags().StringVar(&after, "after", "", "anchor node ID: append the new node after it; a terminal [*] edge on the anchor is moved onto the new node")
 	return cmd
 }
 
