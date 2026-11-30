@@ -58,6 +58,22 @@
   /* 琥珀/青色语义文字（浅底需加深保证对比度） */
   --warn-text: #fcd34d;
   --info-text: #22d3ee;
+
+  /* ===== 节点 widget（node-widget.js）语义变量 =====
+     dark 值 = widget 内联硬编码的现有深色值（详见节点仓 widget-light-theme-audit 报告
+     2.1 表 A），本步注入后页面无任何可见变化——widget 尚未消费这些变量；
+     widget 内联样式采用 var(--nw-*, <深色原值>) 形式，双向向后兼容。 */
+  --nw-surface: rgba(255, 255, 255, 0.04); /* widget 容器底 */
+  --nw-border: rgba(255, 255, 255, 0.1); /* 容器/盒子描边 */
+  --nw-text: rgba(255, 255, 255, 0.85); /* 正文 */
+  --nw-text-strong: rgba(255, 255, 255, 0.92); /* 输入值/强调 */
+  --nw-text-dim: rgba(255, 255, 255, 0.45); /* 次要说明 */
+  --nw-text-faint: rgba(255, 255, 255, 0.32); /* hint/占位 */
+  --nw-input-bg: rgba(255, 255, 255, 0.06);
+  --nw-input-border: rgba(255, 255, 255, 0.14);
+  --nw-btn-bg: rgba(255, 255, 255, 0.07);
+  --nw-media-bg: rgba(0, 0, 0, 0.3); /* 图/视频占位底、代码 chip 底 */
+  --nw-canvas-bg: rgba(0, 0, 0, 0.35); /* 曲线/涂抹画布底（含 #0b1220 的等效） */
 }
 
 :root[data-theme='light'] {
@@ -104,6 +120,20 @@
   /* 琥珀/青色语义文字：amber-700 / cyan-700 */
   --warn-text: #b45309;
   --info-text: #0e7490;
+
+  /* ===== 节点 widget（node-widget.js）语义变量（浅色变体）=====
+     白字正文翻转为 slate-900 系深文字，保证浅灰节点面上可读 */
+  --nw-surface: rgba(255, 255, 255, 0.6); /* 白卡浮在浅灰 --node-surface 上 */
+  --nw-border: rgba(15, 23, 42, 0.12);
+  --nw-text: rgba(15, 23, 42, 0.85);
+  --nw-text-strong: rgba(15, 23, 42, 0.92);
+  --nw-text-dim: rgba(15, 23, 42, 0.55);
+  --nw-text-faint: rgba(15, 23, 42, 0.4);
+  --nw-input-bg: rgba(15, 23, 42, 0.05);
+  --nw-input-border: rgba(15, 23, 42, 0.16);
+  --nw-btn-bg: rgba(15, 23, 42, 0.06);
+  --nw-media-bg: rgba(15, 23, 42, 0.08);
+  --nw-canvas-bg: rgba(15, 23, 42, 0.07);
 }
 
 @layer base {

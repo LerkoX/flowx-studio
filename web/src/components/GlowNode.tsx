@@ -123,7 +123,12 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
     nodeData.status && nodeData.status in statusConfig ? nodeData.status : 'idle'
   ) as NodeWidgetStatus
   // 状态色按主题取双份色板（组件订阅主题，切换时重渲染）
-  const isLight = getCurrentTheme() === 'light'
+  // theme 提为组件内常量：主题切换（下方 useSettingsStore 订阅触发重渲染）时
+  // widgetProps memo 依赖它换代，ModuleNodeWidget 的 propsKey 随之变化，
+  // 从而调用 widget 的 update()（修复 memo 依赖数组不含 theme 的旧缺陷，
+  // 此前 theme 只在首次 mount 时正确，切换后 widget 永远收不到新 theme）
+  const theme = getCurrentTheme()
+  const isLight = theme === 'light'
   const config = isLight
     ? { ...statusConfig[status], color: statusColorsLight[status] }
     : statusConfig[status]
@@ -275,11 +280,11 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
       // 其它媒体产物（kind → URL）：目前用于 kind=input 的输入原图，供对比控件
       // 在推理服务对象被驱逐后仍能复现原图
       media: nodeData.media,
-      theme: getCurrentTheme(),
+      theme,
       locale: typeof navigator !== 'undefined' ? navigator.language : 'zh-CN',
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }),
-    [nodeData.id, nodeData.nodeRef, status, nodeData.inputs, nodeData.outputs, nodeData.params, paramSources, nodeData.onParamsChange, interactive, selectedExecution, nodeData.preview, nodeData.media]
+    [nodeData.id, nodeData.nodeRef, status, nodeData.inputs, nodeData.outputs, nodeData.params, paramSources, nodeData.onParamsChange, interactive, selectedExecution, nodeData.preview, nodeData.media, theme]
   )
 
   const hasInputs = nodeData.inputs && nodeData.inputs.length > 0
