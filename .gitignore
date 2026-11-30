@@ -36,3 +36,6 @@ package-lock.json
 # Temp files
 .tmp/
 .pi-vibe/
+
+# vibe 工作流 worktree 落点
+/.flowx/
