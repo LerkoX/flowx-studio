@@ -11,7 +11,20 @@
  * 组件进入只读展示。除该回调外不暴露 Studio 其他能力与认证信息。
  */
 
-export type NodeWidgetStatus = 'idle' | 'running' | 'success' | 'failed' | 'skipped'
+/**
+ * 节点状态（画布态 + 回放态的执行节点记录取值）。
+ * 回放态直接播种后端执行节点记录，因此可能是 pending/paused/cancelled 等；
+ * 旧版组件按 `STATUS_COLORS[status] ?? idle` 兜底即可，新增取值不影响既有渲染。
+ */
+export type NodeWidgetStatus =
+  | 'idle'
+  | 'pending'
+  | 'running'
+  | 'paused'
+  | 'success'
+  | 'failed'
+  | 'cancelled'
+  | 'skipped'
 
 /**
  * 参数绑定来源信息。Studio 解析 workflow YAML 后为每个 config.params 键计算，

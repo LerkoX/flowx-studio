@@ -3,6 +3,8 @@ import { AlertTriangle, Loader2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { NodeWidgetHandle, NodeWidgetMount, NodeWidgetProps } from '@/types/nodeWidget'
 import { BoundedCache } from '@/services/boundedCache'
+import NodeEmptyState, { resolveNodeEmptyState } from '@/components/NodeEmptyState'
+import type { NodeEmptyStateVariant } from '@/components/NodeEmptyState'
 
 /**
  * ModuleNodeWidget — 节点自定义 UI 组件宿主（module 模式）。
@@ -13,6 +15,11 @@ import { BoundedCache } from '@/services/boundedCache'
  *   - ESM：默认导出 mount 函数
  *   - IIFE/UMD：加载后调用 window.FlowXNodeWidget.define(mount) 注册
  * 加载或运行出错时显示警示条，不影响节点卡片其余部分。
+ *
+ * 空态口径（E2E round4）：节点**没有输出**且已进入终态（失败/取消/跳过/成功无产出）时，
+ * 宿主用 `NodeEmptyState` 统一渲染「当前真实状态」的文案（i18n），不再让插件各自
+ * 写死「等待执行…」——那种文案在失败节点上与卡片顶部的错误摘要直接矛盾。
+ * 需要继续编辑参数时可点「显示参数」把插件本体放出来（一次性开关，不持久化）。
  */
 
 // 模块级加载缓存（有界 LRU）：同一 bundle URL 只加载一次（画布上同包多实例共享）。
@@ -107,8 +114,30 @@ interface ModuleNodeWidgetProps {
   width: number
   height: number
   widgetProps: NodeWidgetProps
+  /** 节点失败原因（与卡片顶部错误摘要同源）：失败空态的「查看错误」展开显示 */
+  errorMessage?: string
+  /** 画布正在执行而本节点尚未轮到（此时 status 仍是 idle）：空态按「已排队」文案 */
+  pending?: boolean
   /** 仅供测试注入 bundle 加载器（生产一律用内置 loadWidgetBundle） */
   loader?: (url: string) => Promise<NodeWidgetMount>
+}
+
+/**
+ * 终态空态：这些状态下节点不可能再产出内容，插件本体渲染的「等待执行…」类文案
+ * 一定是错的 → 由宿主空态直接替代插件（可用「显示参数」手动放回插件）。
+ *
+ * 只取「负向终态」（失败/取消/跳过）：卡片已是红/灰终态，插件占位文案在此时
+ * 最具误导性。`successEmpty`（成功但零输出）不在此列——成功的节点上插件可能
+ * 仍在展示参数派生的媒体（如 load-* 类节点的原图），宁可保留插件，只在插件
+ * 确实什么都没渲染时由宿主兜底（见 hostEmpty）。
+ * 活跃态（idle/pending/running/paused）同理不替代：插件在展示进度、预览帧或参数编辑器。
+ */
+const TERMINAL_EMPTY_VARIANTS: NodeEmptyStateVariant[] = ['failed', 'cancelled', 'skipped']
+
+/** 节点是否真的产出了内容（空字符串/undefined 不算产出） */
+function hasRealOutput(outputs: Record<string, string> | undefined | null): boolean {
+  if (!outputs) return false
+  return Object.values(outputs).some((v) => v !== undefined && v !== null && String(v) !== '')
 }
 
 // 视口门控的预加载余量：距视口边缘 300px 时就开始挂载，滚动/缩放时不会有可见的
@@ -161,6 +190,8 @@ const ModuleNodeWidgetInner = ({
   width,
   height,
   widgetProps,
+  errorMessage,
+  pending,
   loader,
 }: ModuleNodeWidgetProps) => {
   const { t } = useTranslation()
@@ -173,12 +204,28 @@ const ModuleNodeWidgetInner = ({
   propsRef.current = widgetProps
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  // 宿主侧探测：插件挂载成功但一个节点都没渲染（bundle 空实现 / 内部媒体全部失败）
+  const [hostEmpty, setHostEmpty] = useState(false)
+  // 终态空态下用户手动放回插件本体（编辑参数用；切换节点/状态后重置）
+  const [showWidget, setShowWidget] = useState(false)
   // 重试序号：>0 时给 bundle URL 追加 _retry= 参数。Chrome 会把动态 import 的
   // 失败按 URL 缓存到页面生命周期结束（module map），ESM bundle 也无法靠
   // <script> 标签兜底恢复（export 语句按 classic script 解析必报语法错），
   // 因此重试必须换 URL 才能绕开失败缓存（曾致整页组件加载失败后只能刷新页面）
   const [retryNonce, setRetryNonce] = useState(0)
   const autoRetryRef = useRef(0)
+
+  // 节点当前的空态（null = 有输出可展示，不该出空态）：状态 → 文案映射见
+  // NodeEmptyState（单一事实来源，含 i18n 中英双语）
+  const emptyState = resolveNodeEmptyState({
+    status: widgetProps.status,
+    pending,
+    hasOutput: hasRealOutput(widgetProps.outputs),
+    mediaError: hostEmpty,
+  })
+  // 终态空态直接替代插件本体（插件此时只会渲染自己的「等待执行…」类占位）
+  const replaceWidget =
+    !!emptyState && !showWidget && TERMINAL_EMPTY_VARIANTS.includes(emptyState.variant)
 
   // url 变化（节点包更新换了 ?v=）时重置重试状态
   useEffect(() => {
@@ -223,6 +270,12 @@ const ModuleNodeWidgetInner = ({
 
     // 不在视口附近：不挂载（再次进入视口时重新挂载，走 moduleCache 里的已加载 bundle）
     if (!active) return
+    // 终态空态替代插件：不加载也不挂载（用户点「显示参数」后本 effect 重跑）
+    if (replaceWidget) {
+      setLoading(false)
+      setHostEmpty(false)
+      return
+    }
     // 捕获宿主节点：门控切换时 React 可能复用同一个 div（type 相同）并把 ref 置空，
     // cleanup 里再读 containerRef 会拿不到节点，widget 自己插进容器的 DOM 就清不掉了
     const hostEl = containerRef.current
@@ -271,7 +324,28 @@ const ModuleNodeWidgetInner = ({
       // 组件未正确清理时兜底清空容器
       if (hostEl) hostEl.innerHTML = ''
     }
-  }, [url, retryNonce, active, loader])
+  }, [url, retryNonce, active, loader, replaceWidget])
+
+  // 插件挂载后一个 DOM 周期都没渲染内容 → 宿主空态兜底（bundle 空实现 / 媒体源
+  // 全抹）。不解析插件内部结构，只看容器里有没有节点，守住「插件内容对 Studio 不透明」。
+  useEffect(() => {
+    if (!active || replaceWidget || loading || error) {
+      setHostEmpty(false)
+      return
+    }
+    const el = containerRef.current
+    if (!el) return
+    const timer = setTimeout(() => {
+      const alive = el.isConnected !== false
+      setHostEmpty(alive && el.childElementCount === 0 && !el.textContent?.trim())
+    }, 500)
+    return () => clearTimeout(timer)
+  }, [active, replaceWidget, loading, error, url, widgetProps.status, widgetProps.outputs])
+
+  // 节点状态变化（尤其回到活跃态）时收起手动展开的插件，回到宿主空态口径
+  useEffect(() => {
+    setShowWidget(false)
+  }, [widgetProps.status, widgetProps.nodeId])
 
   // 数据推送：props 内容变化时调用组件的 update()
   // 用轻量指纹代替「整份 props 的 JSON.stringify」（P-14）：预览期每帧都要重算，
@@ -320,17 +394,64 @@ const ModuleNodeWidgetInner = ({
   // 不改变节点 measured（尺寸变化会触发整图重排）
   const placeholderHeight = height
 
+  // 宿主空态：「显示参数」开关（终态空态下插件被替代时给用户留的编辑入口）
+  const paramsToggle = (
+    <button
+      type="button"
+      className="text-[10px] underline underline-offset-2 opacity-80 hover:opacity-100 pointer-events-auto"
+      onClick={(e) => {
+        e.stopPropagation()
+        setShowWidget((v) => !v)
+      }}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      {showWidget ? t('canvas.emptyState.hideParams') : t('canvas.emptyState.showParams')}
+    </button>
+  )
+  // 状态→文案全部由 NodeEmptyState 统一给出（i18n，中英双语）；此处只决定摆在哪：
+  // - 终态（failed/cancelled/skipped/successEmpty）→ 替代插件本体（插件只会画自己的占位）
+  // - 插件渲染为空（hostEmpty：bundle 空实现/媒体源抹）→ 宿主兜底
+  // 活跃态（idle/pending/running/paused）不介入：插件在展示进度、预览帧或参数编辑器
+  const showEmptyState =
+    active &&
+    !!emptyState &&
+    (TERMINAL_EMPTY_VARIANTS.includes(emptyState.variant) || hostEmpty)
+  const emptyStateNode =
+    showEmptyState && emptyState ? (
+      <NodeEmptyState
+        testId="node-widget-empty-state"
+        status={widgetProps.status}
+        pending={pending}
+        hasOutput={false}
+        mediaError={hostEmpty}
+        errorMessage={errorMessage}
+        width={width}
+        minHeight={autoHeight ? undefined : height}
+        compact
+      >
+        {paramsToggle}
+      </NodeEmptyState>
+    ) : null
+
   return (
     <div className="relative" ref={wrapRef} style={autoHeight ? { width } : { width, height }}>
       {active ? (
-        <div
-          ref={containerRef}
-          // nodrag/nowheel：防止组件内的拖拽/滚轮被 React Flow 画布接管
-          className="nodrag nowheel rounded-lg overflow-hidden"
-          style={autoHeight ? { width, height: 'auto', minHeight: 40 } : { width, height }}
-          onClick={(e) => e.stopPropagation()}
-          onPointerDown={(e) => e.stopPropagation()}
-        />
+        <div className="flex flex-col gap-1">
+          {/* 终态空态（失败/取消/跳过/成功无产出）：宿主文案替代插件占位，
+              避免插件写死的「等待执行…」与卡片顶部错误摘要矛盾（E2E round4）。
+              用户点「显示参数」后空态改为置于插件上方，真相始终在前。 */}
+          {emptyStateNode}
+          {!replaceWidget && (
+            <div
+              ref={containerRef}
+              // nodrag/nowheel：防止组件内的拖拽/滚轮被 React Flow 画布接管
+              className="nodrag nowheel rounded-lg overflow-hidden"
+              style={autoHeight ? { width, height: 'auto', minHeight: 40 } : { width, height }}
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+            />
+          )}
+        </div>
       ) : (
         <div
           data-widget-gated="1"
@@ -339,7 +460,7 @@ const ModuleNodeWidgetInner = ({
           style={{ width, height: placeholderHeight }}
         />
       )}
-      {active && loading && (
+      {active && loading && !replaceWidget && (
         <div className="absolute inset-0 flex items-center justify-center rounded-lg bg-white/[0.03] border border-white/5 pointer-events-none">
           <Loader2 size={18} className="animate-spin text-white/30" />
         </div>

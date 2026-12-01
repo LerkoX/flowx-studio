@@ -10,6 +10,7 @@ import { useWorkflowStore } from '@/stores/workflowStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { getCurrentTheme } from '@/utils/theme'
 import ModuleNodeWidget, { buildWidgetUrl } from '@/components/ModuleNodeWidget'
+import NodeEmptyState from '@/components/NodeEmptyState'
 import OutputExplorer from '@/components/OutputExplorer'
 import { useCanvasOverview, useOverviewTitleScale } from '@/features/workflow-canvas/useCanvasOverview'
 import type { NodeWidgetExecution, NodeWidgetParamSource, NodeWidgetProps } from '@/types/nodeWidget'
@@ -122,10 +123,13 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   const { t } = useTranslation()
   const nodeData = data as unknown as GlowNodeData
   const { name, description, language, accentColor = '#6366f1' } = nodeData
-  // 未知状态（如后端执行节点记录的 paused/cancelled/pending）回退为 idle，避免渲染崩溃
-  const status = (
-    nodeData.status && nodeData.status in statusConfig ? nodeData.status : 'idle'
-  ) as NodeWidgetStatus
+  // 节点**原始**状态（透传给 widget / 空态映射）：回放态可能是 pending/cancelled/
+  // paused 等画布态之外的取值，不能在这里就归约成 idle，否则 widget 与空态会把
+  // 「已取消/已暂停」误报成「尚未执行」
+  const nodeStatus = (nodeData.status || 'idle') as NodeWidgetStatus
+  // 视觉状态：未知状态回退为 idle（状态色板/光晕只认这 5 种），避免渲染崩溃
+  type VisualStatus = keyof typeof statusConfig
+  const status = (nodeStatus in statusConfig ? nodeStatus : 'idle') as VisualStatus
   // 状态色按主题取双份色板（组件订阅主题，切换时重渲染）
   // theme 提为组件内常量：主题切换（下方 useSettingsStore 订阅触发重渲染）时
   // widgetProps memo 依赖它换代，ModuleNodeWidget 的 propsKey 随之变化，
@@ -279,7 +283,9 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
     () => ({
       nodeId: nodeData.id,
       nodeRef: nodeData.nodeRef || '',
-      status,
+      // 透传原始状态（含 pending/paused/cancelled），不再先归约成 idle：
+      // widget 与宿主空态都靠它区分「未开始 / 已取消 / 已暂停」
+      status: nodeStatus,
       inputs: inputs || [],
       outputs: outputs || {},
       params: nodeData.params || {},
@@ -293,9 +299,9 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
       media,
       theme,
       locale: typeof navigator !== 'undefined' ? navigator.language : 'zh-CN',
-      // eslint-disable-next-line react-hooks/exhaustive-deps
     }),
-    [nodeData.id, nodeData.nodeRef, status, inputs, outputs, nodeData.params, paramSources, nodeData.onParamsChange, interactive, selectedExecution, preview, media, theme]
+    // 依赖已列全（nodeStatus 已取代旧的内联 status 变量），无需 disable 注释
+    [nodeData.id, nodeData.nodeRef, nodeStatus, inputs, outputs, nodeData.params, paramSources, nodeData.onParamsChange, interactive, selectedExecution, preview, media, theme]
   )
 
   const hasInputs = inputs && inputs.length > 0
@@ -589,6 +595,24 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
           )}
         </div>
 
+        {/* 无自定义 UI、也没有任何输入输出的节点：用统一的「状态→文案」空态代替一片空白。
+            否则卡片只有状态芯片，看不出「已跳过 / 已取消 / 成功但无产出」的区别。
+            失败节点不在这里重复文案——顶部已有错误摘要条（行为保持不变）。 */}
+        {!hasUI &&
+          !hasDetails &&
+          !errorMessage &&
+          (nodeStatus !== 'idle' || pendingDuringRun) && (
+            <div className="mt-2">
+              <NodeEmptyState
+                testId="glow-node-empty-state"
+                status={nodeStatus}
+                pending={pendingDuringRun}
+                hasOutput={false}
+                compact
+              />
+            </div>
+          )}
+
         {/* 输出连接点 */}
         <Handle
           type="source"
@@ -612,6 +636,8 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                 width={widgetWidth}
                 height={0}
                 widgetProps={widgetProps}
+                errorMessage={errorMessage}
+                pending={pendingDuringRun}
               />
             ) : (
               <ModuleNodeWidget
@@ -619,6 +645,8 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                 width={widgetWidth}
                 height={uiHeight}
                 widgetProps={widgetProps}
+                errorMessage={errorMessage}
+                pending={pendingDuringRun}
               />
             )}
             {!isMobile && hasDetails && (
