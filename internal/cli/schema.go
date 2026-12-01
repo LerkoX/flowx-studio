@@ -214,6 +214,59 @@ var schemas = map[string]string{
   },
   "required": ["id"]
 }`,
+	"workflow restore": `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "flowx-studio workflow restore",
+  "type": "object",
+  "properties": {
+    "id":   {"type": "integer", "description": "流水线 ID（必填）"},
+    "rev":  {"type": "integer", "description": "要恢复到的快照版本号（必填）；版本号可用 workflow history 查看"},
+    "note": {"type": "string", "description": "可选备注，记录在恢复产生的新版本上；缺省自动记 restored from rev N"},
+    "yes":  {"type": "boolean", "default": false, "description": "跳过确认提示（非交互 shell 必须显式提供）"}
+  },
+  "required": ["id", "rev"],
+  "description": "撤回流水线模板到指定快照版本；仅恢复 yamlConfig，其余字段维持当前值。append-only：产生一条 source=restore 的新版本而非物理回滚；目标内容与当前一致时去重不产生新版本。HTTP 404 = 流水线/版本不存在（旧流水线可能无快照）；409 = 内容被并发修改（乐观锁）"
+}`,
+	"workflow undo": `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "flowx-studio workflow undo",
+  "type": "object",
+  "properties": {
+    "id":    {"type": "integer", "description": "流水线 ID（必填）"},
+    "steps": {"type": "integer", "default": 1, "description": "从最新版本往回退的步数（默认 1，即回到上一版）"},
+    "note":  {"type": "string", "description": "可选备注，记录在恢复产生的新版本上"},
+    "yes":   {"type": "boolean", "default": false, "description": "跳过确认提示（非交互 shell 必须显式提供）"}
+  },
+  "required": ["id"],
+  "description": "撤销最近的修改：等价于 restore 到 current-steps 版本（按时间线位置取目标，版本号空洞安全）。恢复本身也会追加一条新版本，因此连续 undo 即逐步回退"
+}`,
+	"execution restore": `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "flowx-studio execution restore",
+  "type": "object",
+  "properties": {
+    "id":   {"type": "integer", "description": "执行实例 ID（必填）"},
+    "rev":  {"type": "integer", "description": "要恢复到的快照版本号（必填）；版本号可用 execution history 查看"},
+    "node": {"type": "string", "description": "覆盖自动计算的 reset 起点节点 ID（恢复后该节点及其下游被重置为未执行态）"},
+    "note": {"type": "string", "description": "可选备注，记录在恢复产生的新版本上"},
+    "yes":  {"type": "boolean", "default": false, "description": "跳过确认提示（非交互 shell 必须显式提供）"}
+  },
+  "required": ["id", "rev"],
+  "description": "撤回执行实例的运行时快照到指定版本（两步法：快照写回 + 变更节点及其下游重置）。running/pending/paused 状态的执行被拒（HTTP 409）；终态（success/failed/cancelled）可恢复"
+}`,
+	"execution undo": `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "flowx-studio execution undo",
+  "type": "object",
+  "properties": {
+    "id":    {"type": "integer", "description": "执行实例 ID（必填）"},
+    "steps": {"type": "integer", "default": 1, "description": "从最新版本往回退的步数（默认 1，即回到上一版）"},
+    "note":  {"type": "string", "description": "可选备注，记录在恢复产生的新版本上"},
+    "yes":   {"type": "boolean", "default": false, "description": "跳过确认提示（非交互 shell 必须显式提供）"}
+  },
+  "required": ["id"],
+  "description": "撤销执行快照的最近修改：等价于 restore 到 current-steps 版本。running/pending/paused 状态被拒（HTTP 409）"
+}`,
 }
 
 // maybePrintSchema 在 --schema 生效时打印该命令的参数 JSON Schema 并返回 true。

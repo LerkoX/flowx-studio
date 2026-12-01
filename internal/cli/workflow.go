@@ -27,6 +27,8 @@ func NewWorkflowCmd() *cobra.Command {
 		newWorkflowDeleteCmd(),
 		newWorkflowRunCmd(),
 	)
+	// YAML 快照历史：history / show-snap / diff / restore / undo（见 snapshot.go）
+	addSnapshotCommands(cmd, snapKindWorkflow)
 	return cmd
 }
 
