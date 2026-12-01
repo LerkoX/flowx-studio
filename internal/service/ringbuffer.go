@@ -34,6 +34,9 @@ func (r *LogRingBuffer) Append(execID int64, entry map[string]interface{}) {
 
 // Recent 返回指定执行缓冲的日志副本（按追加顺序）。
 func (r *LogRingBuffer) Recent(execID int64) []map[string]interface{} {
+	if r == nil {
+		return nil
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	buf := r.buffers[execID]
@@ -42,8 +45,11 @@ func (r *LogRingBuffer) Recent(execID int64) []map[string]interface{} {
 	return out
 }
 
-// Remove 删除指定执行的缓冲区（执行清理时调用）。
+// Remove 删除指定执行的缓冲区（执行结束时调用；幂等，未创建过缓冲也安全）。
 func (r *LogRingBuffer) Remove(execID int64) {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.buffers, execID)

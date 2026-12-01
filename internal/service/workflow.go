@@ -865,6 +865,11 @@ func pollWorkflowTerminal(getStatus func() (string, error), interval time.Durati
 }
 
 func (s *WorkflowService) runWorkflow(execID int64, wf *model.Workflow) {
+	// 执行结束（任何退出路径，含启动失败）即回收本执行的内存日志环形缓冲区：
+	// 否则每个跑过的执行都会留下最多 1000 条日志对象常驻到进程重启。
+	// 结束后前端从 DB 读历史日志，不再需要内存回放。
+	defer s.logRing.Remove(execID)
+
 	ctx := context.Background()
 	startTime := time.Now()
 
@@ -1063,6 +1068,15 @@ func (s *WorkflowService) resolveFinalStatusFromNodes(execID int64) (string, str
 	return "success", ""
 }
 
+// executionListColumns 是执行列表接口返回的列集合（刻意不含 metadata_json 与 runtime_yaml）。
+//
+// executions.metadata_json 存着整跑所有节点的输出（transcript 类节点可达几十 MB），
+// runtime_yaml 是整份执行快照；两者都只在「选中某次执行」（详情接口）时用得上，
+// 随列表下发会让每次翻页都把几十 MB JSON 传一遍（前端还得逐条 JSON.parse）。
+// 列表侧实际只消费 id / status / trigger / 时间 / 时长 / 错误信息。
+const executionListColumns = `id, workflow_id, status, trigger, started_at, completed_at,
+	duration_ms, result, error_message, error_node_id, created_at`
+
 // ListExecutions 获取执行历史
 func (s *WorkflowService) ListExecutions(workflowID int64, status string, page, pageSize int) (*model.PaginatedResponse, error) {
 	if page < 1 {
@@ -1094,7 +1108,7 @@ func (s *WorkflowService) ListExecutions(workflowID int64, status string, page, 
 		return nil, fmt.Errorf("failed to count executions: %w", err)
 	}
 
-	query := "SELECT * FROM executions " + whereClause + " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+	query := "SELECT " + executionListColumns + " FROM executions " + whereClause + " ORDER BY created_at DESC LIMIT ? OFFSET ?"
 	args = append(args, pageSize, (page-1)*pageSize)
 
 	var executions []model.Execution
@@ -1555,6 +1569,9 @@ func (s *WorkflowService) persistRuntimeEvent(evt runtime.ExecutionEvent) {
 		metadata, _ := evt.Data["metadata"].(map[string]interface{})
 		s.setExecutionMetadata(evt.ExecutionID, strings.ToLower(status), "", params, metadata, "")
 		delete(s.metaCache, evt.ExecutionID)
+		// 引擎已报终态：本次执行的日志回放缓存一并回收（与 runWorkflow 的
+		// defer 幂等，先到先清）；此后历史日志走 DB 查询。
+		s.logRing.Remove(evt.ExecutionID)
 	}
 
 	s.eventBus.Publish(event.Event{
