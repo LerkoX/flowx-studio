@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useParams, useSearchParams, Navigate } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
-import { ChevronRight, ChevronLeft, Play, Pause, Loader2, History, Square } from 'lucide-react'
+import { ChevronRight, ChevronLeft, Play, Pause, Loader2, History, Square, Clock } from 'lucide-react'
 import WorkflowCanvas, { flushNodeParamsPersist } from '@/features/workflow-canvas/WorkflowCanvas'
 import WorkflowConfigPanel from '@/features/workflow-canvas/WorkflowConfigPanel'
 import ExecutionContextBar from '@/features/workflow-canvas/ExecutionContextBar'
 import ExecutionNodesPanel from '@/features/workflow-canvas/ExecutionNodesPanel'
 import AnimatedTabContent from '@/features/workflow-canvas/AnimatedTabContent'
+import SnapshotHistoryDrawer from '@/features/workflow-canvas/SnapshotHistoryDrawer'
 import { selectExecutionAndSync } from '@/features/workflow-canvas/executionSelection'
 import LogViewer from '@/components/LogViewer'
 import { useAppStore } from '@/stores/appStore'
@@ -87,6 +88,8 @@ export default function WorkflowCanvasPage() {
   const [starting, setStarting] = useState(false)
   const [pausePending, setPausePending] = useState(false)
   const [cancelPending, setCancelPending] = useState(false)
+  // 快照历史抽屉（顶栏「历史」入口）：编辑态看流水线模板版本，回放态看执行快照版本
+  const [snapshotHistoryOpen, setSnapshotHistoryOpen] = useState(false)
   // 运行按钮不再探测「本流水线存活执行」来禁用：没选中任何执行时（编辑态）按钮
   // 总是可点，同流水线允许多次并发发起（资源竞争由执行器/全局并发上限约束）。
   // 运行态只跟着选中执行自身的状态（selectedRunning）走
@@ -404,15 +407,30 @@ export default function WorkflowCanvasPage() {
     )
   ) : null
 
-  // 顶部工具栏动作区：运行/续跑按钮 + 实时执行时的暂停/恢复/终止按钮
-  const canvasAction =
-    runButton || pauseResumeButton || cancelButton ? (
-      <>
-        {runButton}
-        {pauseResumeButton}
-        {cancelButton}
-      </>
-    ) : null
+  // 顶栏「历史」（快照历史）入口：图标 + tooltip，打开右侧抽屉。
+  // 与既有 History 图标按钮（执行历史下拉）区分：本入口是流水线/执行的 YAML 版本
+  // 时间线（快照），编辑态与回放态都可用——回放态下自动切换为该执行的快照历史
+  const snapshotHistoryButton = (
+    <button
+      onClick={() => setSnapshotHistoryOpen(true)}
+      className="flex items-center justify-center w-7 h-7 rounded-md flex-shrink-0
+                 text-white/60 hover:text-white/80 hover:bg-white/10 transition-colors"
+      title={t('canvas.tabHistory')}
+      data-testid="snapshot-history-entry"
+    >
+      <Clock size={isMobile ? 13 : 14} />
+    </button>
+  )
+
+  // 顶部工具栏动作区：运行/续跑按钮 + 实时执行时的暂停/恢复/终止按钮 + 快照历史入口
+  const canvasAction = (
+    <>
+      {runButton}
+      {pauseResumeButton}
+      {cancelButton}
+      {snapshotHistoryButton}
+    </>
+  )
 
   const renderTabContent = () => {
     switch (activeTab) {
@@ -444,6 +462,34 @@ export default function WorkflowCanvasPage() {
       workflowId={currentWorkflow?.id || routeWorkflowId}
       open={switcherOpen}
       onOpenChange={setSwitcherOpen}
+    />
+  )
+
+  // 快照恢复成功后的联动刷新：
+  // - workflow（编辑态）：服务端 yamlConfig 已变更 → 重新拉取写回 store，
+  //   画布经既有 setCurrentWorkflow 链路整体重渲染
+  // - execution（回放态）：服务端发布 execution.updated，store 订阅自动刷回放画布；
+  //   这里主动再拉一次执行与节点状态并同步画布，兑底 SSE 断线丢事件的场景
+  const handleSnapshotRestored = () => {
+    if (isPlayback && selectedExecutionId) {
+      void selectExecutionAndSync(selectedExecutionId)
+    } else if (routeWorkflowId) {
+      getWorkflow(routeWorkflowId)
+        .then((resp) => {
+          if (resp.data) setCurrentWorkflow({ ...resp.data, id: String(resp.data.id) })
+        })
+        .catch((err) => console.error('Failed to refresh workflow after restore:', err))
+    }
+  }
+
+  const snapshotDrawer = (
+    <SnapshotHistoryDrawer
+      open={snapshotHistoryOpen}
+      onClose={() => setSnapshotHistoryOpen(false)}
+      kind={isPlayback ? 'execution' : 'workflow'}
+      targetId={isPlayback ? selectedExecutionId : (currentWorkflow?.id ?? routeWorkflowId ?? null)}
+      executionStatus={selectedExecution?.status ?? null}
+      onRestored={handleSnapshotRestored}
     />
   )
 
@@ -557,6 +603,7 @@ export default function WorkflowCanvasPage() {
               </motion.div>
           )}
         </AnimatePresence>
+        {snapshotDrawer}
         {confirmDialog}
       </div>
     )
@@ -640,6 +687,7 @@ export default function WorkflowCanvasPage() {
           </motion.button>
         )}
       </AnimatePresence>
+      {snapshotDrawer}
     </div>
   )
 }
