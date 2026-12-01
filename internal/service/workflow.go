@@ -950,7 +950,7 @@ func (s *WorkflowService) runWorkflow(execID int64, wf *model.Workflow) {
 
 	completedAt := time.Now()
 	durationMs := int(time.Since(startTime).Milliseconds())
-	var errorMsg string
+	var errorMsg, errorNodeID string
 	if workflowErr != nil {
 		// workflow 实例完成即被 RunAsync 删除，GetWorkflowStatus 可能跑输拿到 not found。
 		// 此时 execution_complete 事件先于实例删除进入事件队列，事件桥随后会把引擎
@@ -960,8 +960,9 @@ func (s *WorkflowService) runWorkflow(execID int64, wf *model.Workflow) {
 			finalStatus = st
 		} else {
 			// 事件桥超时未落库：按执行节点状态兜底判断
-			nodeStatus, nodeErrMsg := s.resolveFinalStatusFromNodes(execID)
+			nodeStatus, nodeID, nodeErrMsg := s.resolveFinalStatusFromNodes(execID)
 			finalStatus = nodeStatus
+			errorNodeID = nodeID
 			if nodeErrMsg != "" {
 				errorMsg = nodeErrMsg
 				s.logExecutionError(execID, "", "workflow execution failed: "+errorMsg)
@@ -982,8 +983,25 @@ func (s *WorkflowService) runWorkflow(execID int64, wf *model.Workflow) {
 		finalStatus = "cancelled"
 	}
 
-	s.db.Exec("UPDATE executions SET status = ?, completed_at = ?, duration_ms = ?, error_message = ? WHERE id = ?",
-		finalStatus, completedAt, durationMs, errorMsg, execID)
+	// 失败可解释（ux B-2）：只对 failed 写入错误摘要与首失败节点 ID，
+	// success/cancelled 一律不写错误（旧错误一并清空，避免续跑成功后残留）。
+	// 节点行内 error 已由 node_complete 事件落库，此处汇总为执行级结论
+	if finalStatus == "failed" {
+		if errorNodeID == "" || errorMsg == "" {
+			nodeID, msg := s.executionFailureSummary(execID)
+			if errorNodeID == "" {
+				errorNodeID = nodeID
+			}
+			if errorMsg == "" {
+				errorMsg = msg
+			}
+		}
+	} else {
+		errorMsg, errorNodeID = "", ""
+	}
+
+	s.db.Exec("UPDATE executions SET status = ?, completed_at = ?, duration_ms = ?, error_message = NULLIF(?, ''), error_node_id = NULLIF(?, '') WHERE id = ?",
+		finalStatus, completedAt, durationMs, errorMsg, errorNodeID, execID)
 
 	s.setExecutionMetadata(execID, finalStatus, "manual", nil, nil, errorMsg)
 
@@ -1039,33 +1057,126 @@ func (s *WorkflowService) waitEventBridgeTerminal(execID int64, timeout time.Dur
 	return ""
 }
 
-// resolveFinalStatusFromNodes 当 workflow 已被清理时，根据执行节点状态兜底判断最终结果
-func (s *WorkflowService) resolveFinalStatusFromNodes(execID int64) (string, string) {
+// maxErrorMessageLen 错误摘要落库长度上限（按字符计）。
+//
+// 节点失败文本主要来自命令行退出码/第三方服务报错，通常一两行；但 executor
+// 偶发把整段输出当作错误回传，traceback 可达数十 KB。截断避免把 executions /
+// execution_nodes 两行写成巨型 TEXT，也避免 SSE 单帧超大。
+const maxErrorMessageLen = 2000
+
+// truncateErrorMessage 截断错误摘要（超限时用省略号作尾，保留带结论的前半段）。
+// 按 rune 截断，不会把 UTF-8 字符切碎成乱码。
+func truncateErrorMessage(msg string, limit int) string {
+	if limit <= 0 {
+		return msg
+	}
+	runes := []rune(msg)
+	if len(runes) <= limit {
+		return msg
+	}
+	return string(runes[:limit-1]) + "…"
+}
+
+// lastErrorLog 查该执行（可限定节点）最后一条 error 级日志。
+// nodeID 为空时跨节点取最后一条，返回日志自身携带的 node_id（可能为空）。
+// 用途：节点失败事件不带错误文本时的库侧兜底——dag 在节点失败后必推一条
+// error 日志（pushErrorLog），handleLogEntry 已先行落库。
+func (s *WorkflowService) lastErrorLog(execID int64, nodeID string) (string, string) {
+	var row struct {
+		NodeID  sql.NullString `db:"node_id"`
+		Message string         `db:"message"`
+	}
+	query := "SELECT node_id, message FROM execution_logs WHERE execution_id = ? AND level = 'error'"
+	args := []interface{}{execID}
+	if nodeID != "" {
+		query += " AND node_id = ?"
+		args = append(args, nodeID)
+	}
+	query += " ORDER BY id DESC LIMIT 1"
+	if err := s.db.Get(&row, query, args...); err != nil {
+		return "", ""
+	}
+	return row.NodeID.String, strings.TrimSpace(row.Message)
+}
+
+// resolveNodeErrorMessage 取节点失败原因摘要（写入 execution_nodes.error）：
+// 优先用失败事件携带的 error（adapter 从节点运行时状态/错误日志提炼），
+// 缺失时回退到该节点最后一条 error 级日志。
+func (s *WorkflowService) resolveNodeErrorMessage(execID int64, nodeID string, data map[string]interface{}) string {
+	if data != nil {
+		if v, ok := data["error"].(string); ok {
+			if msg := strings.TrimSpace(v); msg != "" {
+				return truncateErrorMessage(msg, maxErrorMessageLen)
+			}
+		}
+	}
+	if nodeID == "" {
+		return ""
+	}
+	_, msg := s.lastErrorLog(execID, nodeID)
+	return truncateErrorMessage(msg, maxErrorMessageLen)
+}
+
+// executionFailureSummary 汇总执行失败原因（写入 executions.error_message / error_node_id）：
+// 首个失败节点（按记录顺序，即最早的失败节点）× 其错误摘要。
+// 节点行内 error 由 node_complete 落库；为空时依次回退到该节点最后一条 error 日志、
+// 整条执行最后一条 error 日志（executor 准备失败等无节点行的场景）。
+func (s *WorkflowService) executionFailureSummary(execID int64) (nodeID, message string) {
+	var row struct {
+		NodeID string         `db:"node_id"`
+		Error  sql.NullString `db:"error"`
+	}
+	err := s.db.Get(&row, `
+		SELECT node_id, error FROM execution_nodes
+		WHERE execution_id = ? AND status = 'failed'
+		ORDER BY id LIMIT 1`, execID)
+	if err == nil {
+		nodeID = row.NodeID
+		message = strings.TrimSpace(row.Error.String)
+		if message == "" {
+			_, message = s.lastErrorLog(execID, nodeID)
+		}
+		return nodeID, truncateErrorMessage(message, maxErrorMessageLen)
+	}
+	// 无 failed 节点行（如节点收尾事件丢失、executor 准备失败）：退到日志侧
+	logNodeID, logMsg := s.lastErrorLog(execID, "")
+	return logNodeID, truncateErrorMessage(logMsg, maxErrorMessageLen)
+}
+
+// resolveFinalStatusFromNodes 当 workflow 已被清理时，根据执行节点状态兜底判断最终结果。
+// 返回（状态，首失败节点 ID，错误摘要）：节点失败原因由 executionFailureSummary 汇总，
+// 供 runWorkflow 写入 executions.error_message / error_node_id。
+func (s *WorkflowService) resolveFinalStatusFromNodes(execID int64) (string, string, string) {
 	var nodes []model.ExecutionNode
 	if err := s.db.Select(&nodes, "SELECT node_id, status FROM execution_nodes WHERE execution_id = ?", execID); err != nil {
-		return "failed", err.Error()
+		return "failed", "", err.Error()
 	}
 	if len(nodes) == 0 {
-		return "failed", "no execution nodes found"
+		return "failed", "", "no execution nodes found"
 	}
 	hasCancelled := false
 	for _, n := range nodes {
 		if n.Status == "failed" {
-			return "failed", ""
+			nodeID, msg := s.executionFailureSummary(execID)
+			return "failed", nodeID, msg
 		}
 		if n.Status == "running" || n.Status == "pending" {
 			// 实例已终结但节点仍停留在进行中状态：节点收尾事件丢失
 			// （如 executor 准备失败未触发 node-failed），属异常终止而非成功
-			return "failed", fmt.Sprintf("node %q was still %s when the workflow ended", n.NodeID, n.Status)
+			nodeID, msg := s.executionFailureSummary(execID)
+			if msg == "" {
+				msg = fmt.Sprintf("node %q was still %s when the workflow ended", n.NodeID, n.Status)
+			}
+			return "failed", nodeID, msg
 		}
 		if n.Status == "cancelled" {
 			hasCancelled = true
 		}
 	}
 	if hasCancelled {
-		return "cancelled", ""
+		return "cancelled", "", ""
 	}
-	return "success", ""
+	return "success", "", ""
 }
 
 // executionListColumns 是执行列表接口返回的列集合（刻意不含 metadata_json 与 runtime_yaml）。
@@ -1478,8 +1589,9 @@ func (s *WorkflowService) persistRuntimeEvent(evt runtime.ExecutionEvent) {
 
 	switch evt.Type {
 	case "execution_start":
-		// 兼容续跑（ContinueExecution）：状态回到 running 并清空完成时间
-		_, _ = s.db.Exec("UPDATE executions SET status = ?, started_at = ?, completed_at = NULL WHERE id = ?",
+		// 兼容续跑（ContinueExecution）：状态回到 running、清空完成时间与
+		// 上一轮的错误结论（重跑后旧错误不得残留；新结果终结时再写入）
+		_, _ = s.db.Exec("UPDATE executions SET status = ?, started_at = ?, completed_at = NULL, error_message = NULL, error_node_id = NULL WHERE id = ?",
 			"running", time.Now(), evt.ExecutionID)
 		if params, ok := evt.Data["params"].(map[string]interface{}); ok {
 			s.setExecutionMetadata(evt.ExecutionID, "running", "", params, nil, "")
@@ -1500,30 +1612,57 @@ func (s *WorkflowService) persistRuntimeEvent(evt runtime.ExecutionEvent) {
 				status = excluded.status,
 				started_at = excluded.started_at,
 				completed_at = NULL,
-				duration_ms = NULL
+				duration_ms = NULL,
+				error = NULL
 		`, evt.ExecutionID, evt.NodeID, nodeName, "running", started)
 	case "node_complete":
 		status := evt.Status
 		if status == "" {
 			status = "success"
 		}
+		// 失败原因摘要：事件里由 adapter 从节点运行时状态/错误日志提炼；
+		// 缺失（旧引擎/旧 adapter 事件）时回退查该节点最后一条 error 日志。
+		// 只对 failed 取，success/cancelled 一律不写错误
+		nodeErr := ""
+		if status == "failed" {
+			nodeErr = s.resolveNodeErrorMessage(evt.ExecutionID, evt.NodeID, evt.Data)
+			if nodeErr != "" {
+				// SSE 下游（画布实时失败提示）也从同一事件拿文本
+				data["error"] = nodeErr
+			}
+		}
 		// 用事件产生时刻（而非消费时刻）计算耗时，事件桥积压时不会虚高
 		completed := evt.Timestamp
 		if completed.IsZero() {
 			completed = time.Now()
 		}
-		var startedAt time.Time
+		// started_at 可能为空（异常/旧数据，或未经 node_start 的收尾事件）：
+		// 用 NullTime 读取，行存在就照常收尾（耗时缺省 0），不能因此丢掉失败原因
+		var startedAt sql.NullTime
 		if err := s.db.Get(&startedAt,
 			"SELECT started_at FROM execution_nodes WHERE execution_id = ? AND node_id = ?",
 			evt.ExecutionID, evt.NodeID); err == nil {
-			duration := int(completed.Sub(startedAt).Milliseconds())
+			duration := 0
+			if startedAt.Valid {
+				duration = int(completed.Sub(startedAt.Time).Milliseconds())
+			}
 			// 仅当存在进行中的运行记录时才收尾：循环图后续迭代中，上游已终结节点
 			// 被跳过时会再次触发 node_complete（无对应 node_start），不能覆盖首轮耗时
 			_, _ = s.db.Exec(`
 				UPDATE execution_nodes
-				SET status = ?, completed_at = ?, duration_ms = ?
+				SET status = ?, completed_at = ?, duration_ms = ?, error = NULLIF(?, '')
 				WHERE execution_id = ? AND node_id = ? AND status = 'running'
-			`, status, completed, duration, evt.ExecutionID, evt.NodeID)
+			`, status, completed, duration, nodeErr, evt.ExecutionID, evt.NodeID)
+		} else if nodeErr != "" {
+			// 无 node_start 行（异常/旧数据）：失败原因仍要有落点
+			_, _ = s.db.Exec(`
+				INSERT INTO execution_nodes (execution_id, node_id, node_name, status, completed_at, error)
+				VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT(execution_id, node_id) DO UPDATE SET
+					status = excluded.status,
+					completed_at = excluded.completed_at,
+					error = excluded.error
+			`, evt.ExecutionID, evt.NodeID, evt.NodeID, status, completed, nodeErr)
 		}
 		// 节点输出（adapter 在 node_complete 事件的 Data.outputs 携带）增量合并进
 		// 执行 metadata：运行中途选中该执行 / 暂停时也能看到已完成节点的输出，
@@ -1565,9 +1704,20 @@ func (s *WorkflowService) persistRuntimeEvent(evt runtime.ExecutionEvent) {
 			_, _ = s.db.Exec("UPDATE executions SET status = ?, completed_at = ? WHERE id = ?",
 				status, time.Now(), evt.ExecutionID)
 		}
+		// 失败可解释（ux B-2）：引擎只报终态，失败原因要在节点行/日志里汇总。
+		// 仅 failed 写入 error_message / error_node_id（首失败节点）；success/cancelled
+		// 不写错误，只清理旧值（续跑成功后不得残留上一轮的错误）。
+		errorMsg, errorNodeID := "", ""
+		if status == "failed" {
+			errorNodeID, errorMsg = s.executionFailureSummary(evt.ExecutionID)
+			data["error"] = errorMsg
+			data["error_node_id"] = errorNodeID
+		}
+		_, _ = s.db.Exec("UPDATE executions SET error_message = NULLIF(?, ''), error_node_id = NULLIF(?, '') WHERE id = ?",
+			errorMsg, errorNodeID, evt.ExecutionID)
 		params, _ := evt.Data["params"].(map[string]interface{})
 		metadata, _ := evt.Data["metadata"].(map[string]interface{})
-		s.setExecutionMetadata(evt.ExecutionID, strings.ToLower(status), "", params, metadata, "")
+		s.setExecutionMetadata(evt.ExecutionID, strings.ToLower(status), "", params, metadata, errorMsg)
 		delete(s.metaCache, evt.ExecutionID)
 		// 引擎已报终态：本次执行的日志回放缓存一并回收（与 runWorkflow 的
 		// defer 幂等，先到先清）；此后历史日志走 DB 查询。

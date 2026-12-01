@@ -58,20 +58,44 @@ func TestResolveFinalStatusFromNodes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			execID := seedExec(tc.nodes...)
-			status, errMsg := svc.resolveFinalStatusFromNodes(execID)
+			status, errNode, errMsg := svc.resolveFinalStatusFromNodes(execID)
 			if status != tc.wantStatus {
 				t.Errorf("status = %q, want %q", status, tc.wantStatus)
 			}
 			if tc.wantErrPart != "" && !contains(errMsg, tc.wantErrPart) {
 				t.Errorf("errMsg = %q, want containing %q", errMsg, tc.wantErrPart)
 			}
+			if tc.wantStatus != "failed" && errNode != "" {
+				t.Errorf("errNode = %q, want empty for %s", errNode, tc.wantStatus)
+			}
 		})
+	}
+
+	// 失败节点定位 + 错误摘要：resolveFinalStatusFromNodes 必须带出首失败节点
+	// 的 node_id 与节点行内 error（executions.error_node_id 的数据源）
+	execID := seedExec("success", "failed", "failed")
+	if _, err := database.Exec(`UPDATE execution_nodes SET error = ? WHERE execution_id = ? AND node_id = 'B'`,
+		"command exited with code 1", execID); err != nil {
+		t.Fatalf("seed node error: %v", err)
+	}
+	status, errNode, errMsg := svc.resolveFinalStatusFromNodes(execID)
+	if status != "failed" || errNode != "B" || errMsg != "command exited with code 1" {
+		t.Errorf("failed node summary = (%q, %q, %q), want (failed, B, command exited with code 1)", status, errNode, errMsg)
+	}
+
+	// 节点行内 error 为空时回退到该节点最后一条 error 日志
+	execID2 := seedExec("failed")
+	if _, err := database.Exec(`INSERT INTO execution_logs (execution_id, node_id, level, message) VALUES (?, 'A', 'error', 'boom from log')`, execID2); err != nil {
+		t.Fatalf("seed log: %v", err)
+	}
+	if status, errNode, errMsg := svc.resolveFinalStatusFromNodes(execID2); status != "failed" || errNode != "A" || errMsg != "boom from log" {
+		t.Errorf("log fallback = (%q, %q, %q), want (failed, A, boom from log)", status, errNode, errMsg)
 	}
 
 	// 无节点记录
 	emptyID := seedExec()
-	if status, errMsg := svc.resolveFinalStatusFromNodes(emptyID); status != "failed" || errMsg == "" {
-		t.Errorf("no nodes: status = %q errMsg = %q, want failed with message", status, errMsg)
+	if status, errNode, errMsg := svc.resolveFinalStatusFromNodes(emptyID); status != "failed" || errMsg == "" || errNode != "" {
+		t.Errorf("no nodes: status = %q errMsg = %q errNode = %q, want failed with message and empty node", status, errMsg, errNode)
 	}
 }
 

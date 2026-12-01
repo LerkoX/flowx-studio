@@ -21,6 +21,22 @@ type Adapter struct {
 	eventCh   chan ExecutionEvent
 	logPusher *LogPusher
 	mu        sync.RWMutex
+
+	// 节点失败原因暂存：dag 的 WorkflowNodeFailed 事件不带错误载荷（只有事件名），
+	// 错误文本只存在于节点运行时状态的 steps[].error（见 nodeFailureSummary）与
+	// 日志流（dag 在节点失败后必推一条 error 级日志）里。executor 准备失败等
+	// 无步骤的场景只能靠日志，因此这里按 exec-/node 记下最后一条 error 日志，
+	// 供失败事件执行器在 node_complete 事件里带出错误摘要。
+	// key = "exec-<id>/<nodeID>"，value = 最后一条 error 日志文本
+	errMu      sync.Mutex
+	lastErrors map[string]string
+}
+
+// 错误日志暂存的最大条目数（仅防御异常长跑/异常泄漏，正常执行远小于此值）
+const maxTrackedNodeErrors = 4096
+
+func nodeErrorKey(executionID int64, nodeID string) string {
+	return fmt.Sprintf("exec-%d/%s", executionID, nodeID)
 }
 
 // exportHandler 执行完成时的快照导出回调（atomic 存储，启动时注册一次）
@@ -44,13 +60,16 @@ func NewAdapter() *Adapter {
 	rt.StartBackground()
 
 	adapter := &Adapter{
-		runtime:   rt,
-		eventCh:   make(chan ExecutionEvent, 100),
-		logPusher: NewLogPusher(),
+		runtime:    rt,
+		eventCh:    make(chan ExecutionEvent, 100),
+		logPusher:  NewLogPusher(),
+		lastErrors: make(map[string]string),
 	}
 
 	// 设置日志推送器
 	rt.SetPusher(adapter.logPusher)
+	// 先于业务侧（service.OnLog）注册：失败事件派发前日志已经过本回调
+	adapter.logPusher.OnLog(adapter.recordErrorLog)
 
 	return adapter
 }
@@ -58,6 +77,103 @@ func NewAdapter() *Adapter {
 // OnLog 注册日志回调
 func (a *Adapter) OnLog(handler func(entry logger.Entry)) {
 	a.logPusher.OnLog(handler)
+}
+
+// recordErrorLog 记录节点最后一条 error 级日志（从日志侧兜底节点失败原因）。
+// 只关心带节点 ID 的 error 日志：dag 在节点失败后总会推一条（pushErrorLog），
+// 无 stderr 输出的命令静默失败也靠它才能拿到文本。
+func (a *Adapter) recordErrorLog(entry logger.Entry) {
+	if entry.Node == "" || entry.Level != logger.LevelError {
+		return
+	}
+	msg := strings.TrimSpace(entry.Message)
+	if msg == "" {
+		msg = strings.TrimSpace(entry.Output)
+	}
+	if msg == "" {
+		return
+	}
+	a.errMu.Lock()
+	defer a.errMu.Unlock()
+	if a.lastErrors == nil {
+		a.lastErrors = make(map[string]string)
+	}
+	if len(a.lastErrors) >= maxTrackedNodeErrors {
+		// 异常超量：整体丢弃重来（旧执行早已结束，不做精细淘汰）
+		a.lastErrors = make(map[string]string)
+	}
+	// entry.Workflow 已由 LogPusher 归一化为 "exec-<id>"
+	a.lastErrors[entry.Workflow+"/"+entry.Node] = msg
+}
+
+// takeNodeError 取出并清除该节点的错误日志暂存（取出即消费：失败事件只消费一次，
+// 避免后续同 ID 节点重跑时误用上一轮的错误文本）。
+func (a *Adapter) takeNodeError(executionID int64, nodeID string) string {
+	if nodeID == "" {
+		return ""
+	}
+	key := nodeErrorKey(executionID, nodeID)
+	a.errMu.Lock()
+	defer a.errMu.Unlock()
+	msg := a.lastErrors[key]
+	delete(a.lastErrors, key)
+	return msg
+}
+
+// forgetNodeError 清除单个节点的错误暂存（节点重新开始执行时调用，
+// 避免上一轮尝试的旧错误文本串到本轮）
+func (a *Adapter) forgetNodeError(executionID int64, nodeID string) {
+	if nodeID == "" {
+		return
+	}
+	key := nodeErrorKey(executionID, nodeID)
+	a.errMu.Lock()
+	defer a.errMu.Unlock()
+	delete(a.lastErrors, key)
+}
+
+// forgetExecutionErrors 清除整条执行的错误暂存（执行开始/结束时回收，
+// 防止暂存长期累积）
+func (a *Adapter) forgetExecutionErrors(executionID int64) {
+	prefix := fmt.Sprintf("exec-%d/", executionID)
+	a.errMu.Lock()
+	defer a.errMu.Unlock()
+	for k := range a.lastErrors {
+		if strings.HasPrefix(k, prefix) {
+			delete(a.lastErrors, k)
+		}
+	}
+}
+
+// nodeFailureSummary 从节点运行时状态提炼失败原因摘要。
+// 取最后一个失败的步骤：dag 的 pushErrorLog 对步骤失败用
+// "step <name> failed: <err>" 格式，这里保持一致（单步骤节点最常见的结果
+// 就是 "step main failed: command exited with code 1"）。
+// 无步骤错误（executor 准备失败、绑定校验之外的裸错误等）返回空串，
+// 由调用方回退到错误日志暂存。
+func nodeFailureSummary(node dag.Node) string {
+	if node == nil {
+		return ""
+	}
+	rs := node.GetRuntimeStatus()
+	if rs == nil {
+		return ""
+	}
+	for i := len(rs.Steps) - 1; i >= 0; i-- {
+		step := rs.Steps[i]
+		if step.Status != core.StatusFailed {
+			continue
+		}
+		errText := strings.TrimSpace(step.Error)
+		if errText == "" {
+			continue
+		}
+		if step.Name != "" {
+			return fmt.Sprintf("step %s failed: %s", step.Name, errText)
+		}
+		return errText
+	}
+	return ""
 }
 
 // ExecuteWorkflow 执行工作流。
@@ -263,6 +379,8 @@ func (l *studioListener) Handle(p dag.Workflow, event dag.Event) {
 	fmt.Printf("[debug] listener exec-%d event=%s\n", l.executionID, event)
 	switch event {
 	case dag.WorkflowStart:
+		// 新执行/续跑开始：清掉上一轮残留的错误暂存
+		l.adapter.forgetExecutionErrors(l.executionID)
 		l.adapter.PushEvent(ExecutionEvent{
 			Type:        "execution_start",
 			ExecutionID: l.executionID,
@@ -274,6 +392,8 @@ func (l *studioListener) Handle(p dag.Workflow, event dag.Event) {
 		})
 	case dag.WorkflowFinish:
 		fmt.Printf("[debug] finish-case exec-%d entered\n", l.executionID)
+		// 执行结束：错误暂存用尽即清（节点失败已在各自的事件里消费）
+		defer l.adapter.forgetExecutionErrors(l.executionID)
 		// 实例在 Run 返回后即被 RunAsync 删除，快照导出必须在事件回调内同步完成
 		if h, ok := exportHandler.Load().(func(int64, string)); ok && h != nil {
 			id := fmt.Sprintf("exec-%d", l.executionID)
@@ -324,6 +444,8 @@ func (l *studioListener) Handle(p dag.Workflow, event dag.Event) {
 		if node != nil {
 			nodeID = node.Id()
 		}
+		// 重跑/下一轮迭代：丢弃该节点上一轮的错误文本
+		l.adapter.forgetNodeError(l.executionID, nodeID)
 		l.adapter.PushEvent(ExecutionEvent{
 			Type:        "node_start",
 			ExecutionID: l.executionID,
@@ -352,15 +474,30 @@ func (l *studioListener) Handle(p dag.Workflow, event dag.Event) {
 		if node != nil {
 			nodeID = node.Id()
 		}
+		// 失败原因：WorkflowNodeFailed 事件本身不带载荷，文本只能从节点运行时
+		// 状态（步骤级 error）或日志流（executor 准备失败等无步骤的场景）取得。
+		// 随 node_complete 事件下发，Studio 据此写 execution_nodes.error 并在
+		// 画布/节点 tab/失败横幅展示（前只管节点名，看不到失败原因）
+		errText := nodeFailureSummary(node)
+		if errText == "" {
+			errText = l.adapter.takeNodeError(l.executionID, nodeID)
+		} else {
+			// 已从运行时状态取到，日志暂存不再需要
+			l.adapter.forgetNodeError(l.executionID, nodeID)
+		}
+		data := map[string]interface{}{
+			"outputs": nodeOutputs(p.Metadata(), nodeID),
+		}
+		if errText != "" {
+			data["error"] = errText
+		}
 		l.adapter.PushEvent(ExecutionEvent{
 			Type:        "node_complete",
 			ExecutionID: l.executionID,
 			NodeID:      nodeID,
 			Status:      "failed",
 			Timestamp:   time.Now(),
-			Data: map[string]interface{}{
-				"outputs": nodeOutputs(p.Metadata(), nodeID),
-			},
+			Data:        data,
 		})
 	}
 }
