@@ -226,6 +226,7 @@ func newExecutionLogsCmd() *cobra.Command {
 	var id int64
 	var nodeID, level string
 	var limit, offset int
+	var beforeID, afterID int64
 	cmd := &cobra.Command{
 		Use:   "logs",
 		Short: "Query execution logs, optionally filtered by node and level",
@@ -242,6 +243,17 @@ func newExecutionLogsCmd() *cobra.Command {
 			}
 			q.Set("limit", strconv.Itoa(limit))
 			q.Set("offset", strconv.Itoa(offset))
+			// 游标分页（与 offset 二选一，服务端以游标优先）：
+			// --before-id N 取 id<N 的更早日志，--after-id N 取 id>N 的新日志（补缺口）
+			if beforeID > 0 {
+				q.Set("before_id", strconv.FormatInt(beforeID, 10))
+			}
+			if afterID > 0 {
+				q.Set("after_id", strconv.FormatInt(afterID, 10))
+				if offset == 0 {
+					q.Set("order", "asc")
+				}
+			}
 
 			data, err := do(cmd.Context(), http.MethodGet,
 				"/executions/"+strconv.FormatInt(id, 10)+"/logs", q, nil)
@@ -281,6 +293,8 @@ func newExecutionLogsCmd() *cobra.Command {
 	cmd.Flags().StringVar(&level, "level", "", "filter by level (debug|info|warn|error|fatal)")
 	cmd.Flags().IntVar(&limit, "limit", 200, "max logs to return")
 	cmd.Flags().IntVar(&offset, "offset", 0, "offset for paging")
+	cmd.Flags().Int64Var(&beforeID, "before-id", 0, "cursor: only logs with id < before-id (older page)")
+	cmd.Flags().Int64Var(&afterID, "after-id", 0, "cursor: only logs with id > after-id (fill gap)")
 	return cmd
 }
 

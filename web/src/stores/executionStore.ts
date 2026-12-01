@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { getExecutions, getExecution, getExecutionYaml, getExecutionNodes, getExecutionLogs } from '@/services/workflowService'
+import { useWorkflowStore } from '@/stores/workflowStore'
 import type { ExecutionStatus, ExecutionNode, ExecutionLog } from '@/types/execution'
 
 export type LogLevel = 'INFO' | 'WARN' | 'ERROR' | 'DEBUG' | 'FATAL'
@@ -46,6 +47,15 @@ interface ExecutionState {
   executionNodes: ExecutionNode[]
   executionLog: ExecutionLog[]
   logsTotal: number
+  // 日志游标（服务端自增 id）：oldestLogId = 窗口内最旧的落库日志 id，
+  // 「加载更早」用它作 before_id 游标；newestLogId = 已加载的最新 id，
+  // 断线重连后用它作 after_id 只补缺口。null 表示还没从 DB 加载过日志
+  //（实时 SSE 条目的 id 是画布生成的合成 id，不参与游标）。
+  oldestLogId: number | null
+  newestLogId: number | null
+  // 服务端 has_more：还有更早的日志可加载。不再用「已加载条数 vs total」
+  // 推算（实时追加会让差值失真）
+  hasMoreOlder: boolean
   // 因内存上限被裁掉（含实时缓冲区溢出）的日志条数，供 UI 显式提示「已省略 N 条」。
   // 语义变化：日志面板不再保证「从第一条起全都在」，但绝不静默丢——计数始终可见
   droppedFromFront: number
@@ -69,6 +79,9 @@ interface ExecutionState {
   // 下拉懒加载下一页执行历史（到底自动触发，内部判重与并发保护）
   loadMoreExecutions: () => Promise<void>
   selectExecution: (id: string | null) => Promise<void>
+  // SSE 断线重连后的状态对账：按执行 id 重拉执行详情（状态/metadata）、
+  // 节点记录与日志缺口（after_id 游标），把断线期间丢的事件补回来
+  resyncSelectedExecution: (executionId?: string) => Promise<void>
   loadExecutionNodes: (executionId: string) => Promise<void>
   loadLatestLogs: (executionId: string) => Promise<void>
   loadOlderLogs: () => Promise<void>
@@ -93,6 +106,21 @@ interface ExecutionState {
 
 // 日志分页大小：初始加载最后 300 条，向上滚动时按 300 条一页懒加载更旧的日志
 const LOG_PAGE_SIZE = 300
+
+// 断线重连补缺口：单页大小与最多翻页数（缺口过大时剩下的仍可手工向上翻页）
+const RESYNC_LOG_PAGE_SIZE = 500
+const RESYNC_LOG_MAX_PAGES = 10
+
+// 日志窗口重置：切执行/清空时日志、总数、省略计数与游标必须一起清，
+// 否则新执行的翻页会带着上一执行的游标（串台/漏行）
+const LOG_WINDOW_RESET = {
+  executionLog: [] as ExecutionLog[],
+  logsTotal: 0,
+  droppedFromFront: 0,
+  oldestLogId: null,
+  newestLogId: null,
+  hasMoreOlder: false,
+}
 
 // 实时日志环形窗口容量（P0）：executionLog 只保留最近 MAX_LIVE_LOGS 条，
 // 更早的从头部裁掉并计入 droppedFromFront。没有上限时 [...old, ...batch] 的
@@ -143,16 +171,28 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
     const batch = realtimeLogBuffer.map(normalizeLog)
     realtimeLogBuffer = []
     set((state) => {
-      const appended = state.executionLog.concat(batch)
+      // 去重：
+      //  ① 落库先于发布（INSERT 后才 publish execution.log），初始化/翻页查询与
+      //     SSE 推送存在自然重叠窗口——不去重会把同一条日志展示两遍；
+      //  ② 断线重连的缺口补齐（after_id）与实时推送也会撞车。
+      // DB 行用 id、SSE 条目用内容指纹（见 logDedupeKeys）。
+      const seen = new Set<string>()
+      for (const l of state.executionLog) for (const k of logDedupeKeys(l)) seen.add(k)
+      const fresh = batch.filter((l) => {
+        const keys = logDedupeKeys(l)
+        if (keys.some((k) => seen.has(k))) return false
+        keys.forEach((k) => seen.add(k))
+        return true
+      })
+      const appended = state.executionLog.concat(fresh)
       // 环形窗口：正常长跑裁到 MAX_LIVE_LOGS；若用户手工加载过更早的分页，
       // 以「追加前的长度」为下限（封顶 MAX_RETAINED_LOGS），避免刚加载的历史
-      // 被下一批实时日志裁掉；两种情况都保持「窗口 = 最新 N 条」的语义，
-      // 因此 loadOlderLogs 的 offset = executionLog.length 依旧成立
+      // 被下一批实时日志裁掉；两种情况都保持「窗口 = 最新 N 条」的语义
       const keep = Math.min(Math.max(MAX_LIVE_LOGS, state.executionLog.length), MAX_RETAINED_LOGS)
       const overflow = appended.length - keep
       return {
         executionLog: overflow > 0 ? appended.slice(overflow) : appended,
-        logsTotal: state.logsTotal + batch.length,
+        logsTotal: state.logsTotal + fresh.length,
         droppedFromFront: state.droppedFromFront + Math.max(0, overflow) + droppedInBuffer,
       }
     })
@@ -174,6 +214,9 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
   executionNodes: [],
   executionLog: [],
   logsTotal: 0,
+  oldestLogId: null,
+  newestLogId: null,
+  hasMoreOlder: false,
   droppedFromFront: 0,
   observedRun: null,
   loadingHistory: false,
@@ -315,10 +358,10 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
       loadingSelected: true,
       // 切到新执行时清空上一执行的日志窗口与省略计数：运行中的执行走 live 分支
       // 不重载日志，不清的话 A 的日志会原样留在 B 的视图里（串台）
-      ...(switching ? { executionLog: [], logsTotal: 0, droppedFromFront: 0 } : null),
+      ...(switching ? LOG_WINDOW_RESET : null),
     })
     if (!id) {
-      set({ executionNodes: [], executionLog: [], logsTotal: 0, droppedFromFront: 0, loadingSelected: false })
+      set({ executionNodes: [], ...LOG_WINDOW_RESET, loadingSelected: false })
       return
     }
     // 正在实时执行的实例：日志由 SSE 逐条推送，此时若从 DB 重载，
@@ -396,9 +439,20 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
         return
       }
       if (resp.code === 200 && resp.data) {
-        const logs = (resp.data.items || []).map(normalizeLog).reverse()
-        // 重新载入尾页 = 日志窗口重建，省略计数随之清零（否则「已省略 N 条」会虚报）
-        set({ executionLog: logs, logsTotal: resp.data.total, droppedFromFront: 0, loadingLogs: false })
+        const items = resp.data.items || []
+        const logs = items.map(normalizeLog).reverse()
+        const ids = items.map((it) => toLogCursorId(it.id))
+        // 重新载入尾页 = 日志窗口重建，省略计数与游标随之重置
+        set({
+          executionLog: logs,
+          logsTotal: resp.data.total,
+          droppedFromFront: 0,
+          loadingLogs: false,
+          oldestLogId: minCursorId(ids),
+          newestLogId: maxCursorId(ids),
+          // has_more 由服务端给（满页时它额外探了一条）；旧服务端无此字段时回退条数比较
+          hasMoreOlder: resp.data.has_more ?? logs.length < resp.data.total,
+        })
       }
     } catch (error) {
       set({ loadingLogs: false })
@@ -406,11 +460,26 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
     }
   },
 
-  // 懒加载更旧的日志：desc 序下 offset = 已加载条数，取回后 prepend 到头部
+  // 懒加载更旧的日志：用 before_id 游标（窗口内最旧的落库日志 id）向更早一页，
+  // 取回后 prepend 到头部。
+  // 不用 offset：运行中执行会实时追加日志，offset=已加载条数 不是稳定游标，
+  // 翻页窗口会漂移（重复行/漏行）。游标是自增 id，追加多少都不影响。
   loadOlderLogs: async () => {
-    const { selectedExecutionId, executionLog, logsTotal, loadingOlder, loadingLogs, logFilter } = get()
+    const {
+      selectedExecutionId,
+      executionLog,
+      logsTotal,
+      loadingOlder,
+      loadingLogs,
+      logFilter,
+      oldestLogId,
+      hasMoreOlder,
+    } = get()
     if (!selectedExecutionId || loadingOlder || loadingLogs) return
-    if (executionLog.length >= logsTotal) return
+    // 服务端 has_more=false 即到底；无游标（从未从 DB 加载成功）时退回旧口径
+    //（已加载条数 < total），避免彻底无法翻页
+    const legacyHasMore = oldestLogId == null && executionLog.length < logsTotal
+    if (!hasMoreOlder && !legacyHasMore) return
     set({ loadingOlder: true })
     try {
       const resp = await getExecutionLogs(selectedExecutionId, {
@@ -418,7 +487,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
         search: logFilter.searchQuery || undefined,
         order: 'desc',
         limit: LOG_PAGE_SIZE,
-        offset: executionLog.length,
+        ...(oldestLogId != null ? { before_id: oldestLogId } : { offset: executionLog.length }),
       })
       // 过期守卫：翻页加载期间用户改选了其他执行，丢弃——否则 A 的旧日志
       // 会被 prepend 进 B 的日志列表
@@ -427,19 +496,147 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
         return
       }
       if (resp.code === 200 && resp.data) {
-        const older = (resp.data.items || []).map(normalizeLog).reverse()
-        const existingIds = new Set(executionLog.map((l) => l.id))
-        set((state) => ({
-          executionLog: [...older.filter((l) => !existingIds.has(l.id)), ...state.executionLog],
-          logsTotal: resp.data.total,
-          loadingOlder: false,
-        }))
+        const items = resp.data.items || []
+        const older = items.map(normalizeLog).reverse()
+        const ids = items.map((it) => toLogCursorId(it.id))
+        set((state) => {
+          // 去重：游标翻页理论上不重叠，但旧服务端/过滤条件变化时可能重叠，
+          // 按 id+内容指纹去重，避免界面上出现重复行
+          const seen = new Set<string>()
+          for (const l of state.executionLog) for (const k of logDedupeKeys(l)) seen.add(k)
+          const fresh = older.filter((l) => {
+            const keys = logDedupeKeys(l)
+            if (keys.some((k) => seen.has(k))) return false
+            keys.forEach((k) => seen.add(k))
+            return true
+          })
+          return {
+            executionLog: [...fresh, ...state.executionLog],
+            logsTotal: resp.data!.total,
+            loadingOlder: false,
+            oldestLogId: minCursorId([state.oldestLogId, minCursorId(ids)]),
+            hasMoreOlder: resp.data!.has_more ?? items.length >= LOG_PAGE_SIZE,
+          }
+        })
       } else {
         set({ loadingOlder: false })
       }
     } catch (error) {
       set({ loadingOlder: false })
       console.error('Failed to load older logs', error)
+    }
+  },
+
+  // SSE 断线重连后的状态对账（data §3.4 缺口 c）：
+  // 断线期间的 execution_completed / node_complete / execution.log 不会补发，
+  // 只重拉工作流定义会留下「执行早已结束、页面还显示运行中」「日志缺一段」。
+  //  ① 执行详情：状态/metadata/错误收敛；已到终态且是本端运行时收尾运行态；
+  //  ② 节点记录：重拉并播种画布状态（失败原因徽章 / 节点灯不再停在 running）；
+  //  ③ 日志：用 after_id 游标只拉缺口（可能多页），按 id/指纹去重；
+  //     没有游标（从未加载过）则退回「重载尾页」。
+  // 全程有过期守卫：对账期间用户切走了执行，迟到的结果一律丢弃。
+  resyncSelectedExecution: async (executionId) => {
+    const id = executionId || get().selectedExecutionId
+    if (!id) return
+
+    // ① 执行详情
+    try {
+      const execResp = await getExecution(id)
+      if (get().selectedExecutionId === id && execResp.code === 200 && execResp.data) {
+        const normalized = normalizeExecution(execResp.data)
+        set({ selectedExecution: normalized })
+        get().updateExecutionStatus(id, normalized.status)
+        // 断线期间已到终态：本端运行标记必须收尾（否则运行按钮/胶囊永久锁定）
+        if (TERMINAL_STATUSES.has(normalized.status) && get().runningExecutionId === id) {
+          get().stopExecution()
+        }
+      }
+    } catch (error) {
+      console.error('Failed to resync execution state', error)
+    }
+    if (get().selectedExecutionId !== id) return
+
+    // ② 节点记录 + 画布状态播种（与 executionSelection.syncCanvasStatusesFromExecutionNodes
+    //    同口径；此处是 store 侧实现，重连时无需画布参与）
+    try {
+      await get().loadExecutionNodes(id)
+      if (get().selectedExecutionId !== id) return
+      const statuses: Record<string, string> = {}
+      const completedAt: Record<string, number> = {}
+      for (const n of get().executionNodes) {
+        statuses[n.nodeId] = n.status
+        if (n.completedAt) completedAt[n.nodeId] = n.completedAt.getTime()
+      }
+      useWorkflowStore.getState().setNodeStatuses(statuses, { completedAt })
+    } catch (error) {
+      console.error('Failed to resync execution nodes', error)
+    }
+    if (get().selectedExecutionId !== id) return
+
+    // ③ 日志缺口
+    const state = get()
+    let cursor = state.newestLogId
+    if (cursor == null) {
+      // 从未从 DB 加载过（或旧响应无 id）：重载尾页作为基准
+      await get().loadLatestLogs(id)
+      return
+    }
+    const { node_id, search } = {
+      node_id: state.logFilter.nodeFilter || undefined,
+      search: state.logFilter.searchQuery || undefined,
+    }
+    for (let page = 0; page < RESYNC_LOG_MAX_PAGES; page++) {
+      let resp
+      try {
+        resp = await getExecutionLogs(id, {
+          node_id,
+          search,
+          order: 'asc',
+          limit: RESYNC_LOG_PAGE_SIZE,
+          after_id: cursor,
+        })
+      } catch (error) {
+        console.error('Failed to resync execution logs', error)
+        return
+      }
+      if (get().selectedExecutionId !== id) return
+      if (!(resp.code === 200 && resp.data)) return
+
+      const items = resp.data.items || []
+      const ids = items.map((it) => toLogCursorId(it.id))
+      const nextCursor = maxCursorId(ids)
+      if (items.length > 0) {
+        const batch = items.map(normalizeLog)
+        set((s) => {
+          const seen = new Set<string>()
+          for (const l of s.executionLog) for (const k of logDedupeKeys(l)) seen.add(k)
+          const fresh = batch.filter((l) => {
+            const keys = logDedupeKeys(l)
+            if (keys.some((k) => seen.has(k))) return false
+            keys.forEach((k) => seen.add(k))
+            return true
+          })
+          if (fresh.length === 0) {
+            return { logsTotal: resp.data!.total, newestLogId: maxCursorId([s.newestLogId, nextCursor]) }
+          }
+          const appended = s.executionLog.concat(fresh)
+          // 与实时追加共用同一条环形窗口规则，避免补缺口把内存撞爆
+          const keep = Math.min(Math.max(MAX_LIVE_LOGS, s.executionLog.length), MAX_RETAINED_LOGS)
+          const overflow = appended.length - keep
+          return {
+            executionLog: overflow > 0 ? appended.slice(overflow) : appended,
+            logsTotal: resp.data!.total,
+            droppedFromFront: s.droppedFromFront + Math.max(0, overflow),
+            newestLogId: maxCursorId([s.newestLogId, nextCursor]),
+            oldestLogId: s.oldestLogId ?? minCursorId(ids),
+          }
+        })
+      } else {
+        set({ logsTotal: resp.data.total })
+      }
+      if (nextCursor == null || nextCursor === cursor) break
+      cursor = nextCursor
+      if (!resp.data.has_more) break
     }
   },
 
@@ -453,9 +650,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
       // 会同时被当成「本端运行」和「后台运行」，胶囊/按钮各显示一份）
       observedRun: null,
       selectedExecutionId: id,
-      executionLog: [],
-      logsTotal: 0,
-      droppedFromFront: 0,
+      ...LOG_WINDOW_RESET,
       executionNodes: [],
       liveLogGapExecutionId: null,
       // 新执行立即进历史列表（置顶占位）：execution.started 是全局事件、前端故意
@@ -583,7 +778,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
 
   clearLogs: () => {
     flushRealtimeLogs()
-    set({ executionLog: [], logsTotal: 0, droppedFromFront: 0 })
+    set({ ...LOG_WINDOW_RESET })
   },
 
   exportLogs: (format) => {
@@ -712,14 +907,58 @@ function normalizeNode(item: unknown): ExecutionNode {
   }
 }
 
+// 落库日志的 id 是自增主键（数字）；实时 SSE 条目的 id 是画布生成的合成串
+//（`${Date.now()}-随机`），不能当游标用。这里统一成 number | null。
+const DB_LOG_ID_PATTERN = /^\d+$/
+
+function toLogCursorId(raw: unknown): number | null {
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw > 0 ? raw : null
+  if (typeof raw === 'string' && DB_LOG_ID_PATTERN.test(raw)) return Number(raw)
+  return null
+}
+
+function minCursorId(ids: Array<number | null>): number | null {
+  let out: number | null = null
+  for (const id of ids) if (id != null && (out == null || id < out)) out = id
+  return out
+}
+
+function maxCursorId(ids: Array<number | null>): number | null {
+  let out: number | null = null
+  for (const id of ids) if (id != null && (out == null || id > out)) out = id
+  return out
+}
+
+/**
+ * 日志去重键。
+ *
+ * DB 日志用自增 id（唯一稳定）；实时 SSE 条目在画布侧生成的 id 无法与 DB 行
+ * 对应，只能用「执行+时间戳+节点+级别+内容」指纹。两种键都参与比较：
+ * 同一条日志先经 SSE 到达、又出现在 DB 查询结果里时才能被认出来（重连补缺口
+ * 与向上翻页都会碰到这种重叠）。
+ * 极端情况下同毫秒的同内容多条日志会被当成重复——对日志展示可接受（与报告
+ * 建议的「按 id/timestamp 去重」一致）。
+ */
+function logDedupeKeys(log: ExecutionLog): string[] {
+  const keys: string[] = []
+  const id = toLogCursorId(log.id)
+  if (id != null) keys.push(`id:${id}`)
+  keys.push(
+    `fp:${log.executionId}|${log.timestamp.getTime()}|${log.nodeId || ''}|${log.level}|${log.message}`,
+  )
+  return keys
+}
+
 function normalizeLog(item: unknown): ExecutionLog {
   const l = item as Record<string, unknown>
   return {
     id: String(l.id || `${Date.now()}-${Math.random().toString(36).slice(2)}`),
     executionId: Number(l.execution_id ?? l.executionId ?? 0),
-    nodeId: l.node_id ? String(l.node_id) : undefined,
-    nodeName: String(l.node_name ?? l.nodeName ?? l.node_id ?? 'system'),
-    stepName: l.step_name ? String(l.step_name) : undefined,
+    // 兼容两种来源：DB/HTTP 返回 snake_case，实时 SSE 条目由画布构造成 camelCase
+    //（漏掉 camelCase 回退会让实时日志丢 nodeId，进而无法与 DB 行做内容指纹去重）
+    nodeId: l.node_id ? String(l.node_id) : l.nodeId ? String(l.nodeId) : undefined,
+    nodeName: String(l.node_name ?? l.nodeName ?? l.node_id ?? l.nodeId ?? 'system'),
+    stepName: l.step_name ? String(l.step_name) : l.stepName ? String(l.stepName) : undefined,
     level: String(l.level || 'info').toUpperCase() as ExecutionLog['level'],
     message: String(l.message ?? ''),
     output: l.output ? String(l.output) : undefined,

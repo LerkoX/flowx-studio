@@ -1555,23 +1555,31 @@ func (s *WorkflowService) runWorkflow(execID int64, wf *model.Workflow) {
 
 // logExecutionError 写入兜底错误日志，确保启动失败时前端仍能看到日志
 func (s *WorkflowService) logExecutionError(execID int64, nodeName, message string) {
-	_, _ = s.db.Exec(`
+	res, _ := s.db.Exec(`
 		INSERT INTO execution_logs (execution_id, node_id, node_name, step_name, level, message, output, timestamp)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	`, execID, nodeName, nodeName, "", "error", message, "", time.Now())
 
+	data := map[string]interface{}{
+		"execution_id": execID,
+		"node_id":      nodeName,
+		"node_name":    nodeName,
+		"step_name":    "",
+		"level":        "error",
+		"message":      message,
+		"output":       "",
+		"timestamp":    time.Now(),
+	}
+	// 与 handleLogEntry 一致：带上落库 id 供前端游标分页/去重
+	if res != nil {
+		if newID, err := res.LastInsertId(); err == nil && newID > 0 {
+			data["id"] = newID
+		}
+	}
+
 	s.eventBus.Publish(event.Event{
 		Type: "execution.log",
-		Data: map[string]interface{}{
-			"execution_id": execID,
-			"node_id":      nodeName,
-			"node_name":    nodeName,
-			"step_name":    "",
-			"level":        "error",
-			"message":      message,
-			"output":       "",
-			"timestamp":    time.Now(),
-		},
+		Data: data,
 	})
 }
 
@@ -1784,59 +1792,126 @@ func (s *WorkflowService) GetExecution(id int64) (*model.Execution, error) {
 	return &exec, nil
 }
 
-// GetExecutionLogs 获取执行日志
+// ExecutionLogQuery 执行日志查询条件。
+//
+// 分页有三套口径（互斥，优先级 BeforeID > AfterID > Offset）：
+//   - Offset：传统偏移分页。深翻页时 SQLite 仍要扫过 offset 行，且并发追加会让
+//     页边界漂移（重复/漏行）——只保留给 CLI / 旧客户端；
+//   - BeforeID：只取 id < BeforeID（desc 序下即「更早一页」），用于前端向上懒加载；
+//   - AfterID：只取 id > AfterID（「比这条更新的」），用于 SSE 断线重连后补齐缺口。
+//
+// 游标基于自增主键 id（与写入顺序严格一致），不受实时追加影响：
+// 无论窗口里新增多少条，游标都不变。
+type ExecutionLogQuery struct {
+	ExecutionID int64
+	NodeID      string
+	Level       string
+	Search      string
+	Order       string
+	Limit       int
+	Offset      int
+	BeforeID    int64
+	AfterID     int64
+}
+
+// GetExecutionLogs 获取执行日志。
 // order 支持 asc/desc（默认 asc），desc 用于前端「取最后 N 条 + 向上懒加载更旧日志」。
 // 排序按 id（自增主键，与写入顺序严格一致），避免同毫秒 timestamp 导致分页错位。
 // nodeID 同时匹配 node_id 与 node_name（节点包可能把展示名写入 node_name）。
 // search 对 message 做 LIKE 模糊匹配，让搜索覆盖未加载的旧日志。
-func (s *WorkflowService) GetExecutionLogs(id int64, nodeID, level, search, order string, limit, offset int) (map[string]interface{}, error) {
-	if limit < 1 || limit > 1000 {
-		limit = 100
+//
+// 响应额外给出 has_more（是否还有下一页）与回显的 before_id/after_id，
+// 让前端不必用「已加载条数 vs total」推算（实时追加会让差值失真）。
+func (s *WorkflowService) GetExecutionLogs(q ExecutionLogQuery) (map[string]interface{}, error) {
+	if q.Limit < 1 || q.Limit > 1000 {
+		q.Limit = 100
 	}
 
-	var conditions []string
-	var args []interface{}
-
-	conditions = append(conditions, "execution_id = ?")
-	args = append(args, id)
-
-	if nodeID != "" {
-		conditions = append(conditions, "(node_id = ? OR node_name = ?)")
-		args = append(args, nodeID, nodeID)
+	// 过滤条件（total 只按过滤条件统计，不含游标：翻页过程中 total 不漂移）
+	var filterConds []string
+	var filterArgs []interface{}
+	filterConds = append(filterConds, "execution_id = ?")
+	filterArgs = append(filterArgs, q.ExecutionID)
+	if q.NodeID != "" {
+		filterConds = append(filterConds, "(node_id = ? OR node_name = ?)")
+		filterArgs = append(filterArgs, q.NodeID, q.NodeID)
 	}
-	if level != "" {
-		conditions = append(conditions, "level = ?")
-		args = append(args, level)
+	if q.Level != "" {
+		filterConds = append(filterConds, "level = ?")
+		filterArgs = append(filterArgs, q.Level)
 	}
-	if search != "" {
-		conditions = append(conditions, "message LIKE ?")
-		args = append(args, "%"+search+"%")
+	if q.Search != "" {
+		filterConds = append(filterConds, "message LIKE ?")
+		filterArgs = append(filterArgs, "%"+q.Search+"%")
 	}
-
-	whereClause := "WHERE " + strings.Join(conditions, " AND ")
 
 	var total int
-	if err := s.db.Get(&total, "SELECT COUNT(*) FROM execution_logs "+whereClause, args...); err != nil {
+	whereFilter := "WHERE " + strings.Join(filterConds, " AND ")
+	if err := s.db.Get(&total, "SELECT COUNT(*) FROM execution_logs "+whereFilter, filterArgs...); err != nil {
 		return nil, fmt.Errorf("failed to count logs: %w", err)
 	}
 
+	// 游标条件叠加在过滤条件之上；带游标时 offset 无意义（忽略，避免双重裁剪）
+	conds := append([]string{}, filterConds...)
+	args := append([]interface{}{}, filterArgs...)
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	cursorUsed := false
+	if q.BeforeID > 0 {
+		conds = append(conds, "id < ?")
+		args = append(args, q.BeforeID)
+		cursorUsed = true
+	}
+	if q.AfterID > 0 {
+		conds = append(conds, "id > ?")
+		args = append(args, q.AfterID)
+		cursorUsed = true
+	}
+	if cursorUsed {
+		offset = 0
+	}
+
 	sortOrder := "ASC"
-	if strings.EqualFold(order, "desc") {
+	desc := strings.EqualFold(q.Order, "desc")
+	if desc {
 		sortOrder = "DESC"
 	}
+	whereClause := "WHERE " + strings.Join(conds, " AND ")
 	query := "SELECT * FROM execution_logs " + whereClause + " ORDER BY id " + sortOrder + " LIMIT ? OFFSET ?"
-	args = append(args, limit, offset)
+	queryArgs := append(append([]interface{}{}, args...), q.Limit, offset)
 
-	var logs []model.ExecutionLog
-	if err := s.db.Select(&logs, query, args...); err != nil {
+	logs := []model.ExecutionLog{}
+	if err := s.db.Select(&logs, query, queryArgs...); err != nil {
 		return nil, fmt.Errorf("failed to get logs: %w", err)
 	}
 
+	// has_more：满页时再探一条，避免前端靠 total 推算（实时追加下不可靠）
+	hasMore := false
+	if len(logs) >= q.Limit && len(logs) > 0 {
+		boundary := logs[len(logs)-1].ID
+		op := "<"
+		if !desc {
+			op = ">"
+		}
+		probeConds := append(append([]string{}, conds...), "id "+op+" ?")
+		probeArgs := append(append([]interface{}{}, args...), boundary)
+		var probe int
+		if err := s.db.Get(&probe, "SELECT COUNT(*) FROM execution_logs WHERE "+strings.Join(probeConds, " AND "), probeArgs...); err != nil {
+			return nil, fmt.Errorf("failed to check log page: %w", err)
+		}
+		hasMore = probe > 0
+	}
+
 	return map[string]interface{}{
-		"items":  logs,
-		"total":  total,
-		"limit":  limit,
-		"offset": offset,
+		"items":     logs,
+		"total":     total,
+		"limit":     q.Limit,
+		"offset":    offset,
+		"before_id": q.BeforeID,
+		"after_id":  q.AfterID,
+		"has_more":  hasMore,
 	}, nil
 }
 
@@ -1853,6 +1928,12 @@ func (s *WorkflowService) GetAllExecutionLogs(executionID int64) ([]model.Execut
 // RecentExecutionLogs 返回执行日志内存环形缓冲区中的最近条目（SSE 重连回放用）。
 func (s *WorkflowService) RecentExecutionLogs(executionID int64) []map[string]interface{} {
 	return s.logRing.Recent(executionID)
+}
+
+// RecentExecutionLogsSince 返回环形缓冲区中 id 大于 afterID 的日志条目（SSE 重连回放用）。
+// afterID <= 0 等价于 RecentExecutionLogs（客户端未带游标）。
+func (s *WorkflowService) RecentExecutionLogsSince(executionID int64, afterID int64) []map[string]interface{} {
+	return s.logRing.Since(executionID, afterID)
 }
 
 // SubscribeEvents 订阅事件
@@ -2079,11 +2160,6 @@ func (s *WorkflowService) handleLogEntry(entry logger.Entry) {
 		ts = time.Now()
 	}
 
-	_, _ = s.db.Exec(`
-		INSERT INTO execution_logs (execution_id, node_id, node_name, step_name, level, message, output, timestamp)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, execID, entry.Node, entry.Node, entry.Step, strings.ToLower(string(entry.Level)), entry.Message, entry.Output, ts)
-
 	logData := map[string]interface{}{
 		"execution_id": execID,
 		"node_id":      entry.Node,
@@ -2093,6 +2169,15 @@ func (s *WorkflowService) handleLogEntry(entry logger.Entry) {
 		"message":      entry.Message,
 		"output":       entry.Output,
 		"timestamp":    ts,
+	}
+	// 带上落库自增 id：前端据此做游标分页/断线补缺口与去重（unix 时间戳同毫秒
+	// 无法区分两条日志，id 是唯一稳定键）。取不到 id 时不写该字段，保持兼容
+	if res, err := s.db.Exec(`INSERT INTO execution_logs (execution_id, node_id, node_name, step_name, level, message, output, timestamp)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		execID, entry.Node, entry.Node, entry.Step, strings.ToLower(string(entry.Level)), entry.Message, entry.Output, ts); err == nil {
+		if newID, idErr := res.LastInsertId(); idErr == nil && newID > 0 {
+			logData["id"] = newID
+		}
 	}
 	s.logRing.Append(execID, logData)
 	s.eventBus.Publish(event.Event{

@@ -239,7 +239,12 @@ export async function getExecutionLogs(
     search?: string
     order?: 'asc' | 'desc'
     limit?: number
+    // 传统偏移分页（向后兼容）。带游标时服务端忽略 offset
     offset?: number
+    // 游标分页（按自增 id）：
+    //   before_id 取 id 更小的日志（「更早一页」），after_id 取 id 更大的日志（补缺口）
+    before_id?: number
+    after_id?: number
   }
 ): Promise<
   ApiResponse<{
@@ -256,6 +261,11 @@ export async function getExecutionLogs(
     total: number
     limit: number
     offset: number
+    // 游标回显（未传时为 0）
+    before_id?: number
+    after_id?: number
+    // 还有下一页（满页时服务端额外探一条；旧服务端无此字段）
+    has_more?: boolean
   }>
 > {
   const response = await apiClient.get(`/api/v1/executions/${executionId}/logs`, { params })

@@ -520,6 +520,13 @@ func (h *WorkflowHandler) GetExecutionYAML(c *gin.Context) {
 }
 
 // GetExecutionLogs 获取执行日志
+//
+// 分页参数（三选一，优先级 before_id > after_id > offset）：
+//   - offset：传统偏移分页（向后兼容，CLI 与旧客户端仍按它翻页）
+//   - before_id：只返回 id 更小的日志（「更早一页」），配合 order=desc 向上懒加载
+//   - after_id：只返回 id 更大的日志（「更新的那些」），用于 SSE 断线重连补齐缺口
+//
+// 非法（非数字/负数）的游标参数返回 400，避免静默退回「从头发」导致重复加载。
 func (h *WorkflowHandler) GetExecutionLogs(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -527,20 +534,53 @@ func (h *WorkflowHandler) GetExecutionLogs(c *gin.Context) {
 		return
 	}
 
-	nodeID := c.Query("node_id")
-	level := c.Query("level")
-	search := c.Query("search")
-	order := c.Query("order")
+	beforeID, err := parseLogCursor(c.Query("before_id"))
+	if err != nil {
+		Error(c, http.StatusBadRequest, "invalid before_id")
+		return
+	}
+	afterID, err := parseLogCursor(c.Query("after_id"))
+	if err != nil {
+		Error(c, http.StatusBadRequest, "invalid after_id")
+		return
+	}
+	if beforeID > 0 && afterID > 0 {
+		Error(c, http.StatusBadRequest, "before_id and after_id are mutually exclusive")
+		return
+	}
+
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
 	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
 
-	result, err := h.service.GetExecutionLogs(id, nodeID, level, search, order, limit, offset)
+	result, err := h.service.GetExecutionLogs(service.ExecutionLogQuery{
+		ExecutionID: id,
+		NodeID:      c.Query("node_id"),
+		Level:       c.Query("level"),
+		Search:      c.Query("search"),
+		Order:       c.Query("order"),
+		Limit:       limit,
+		Offset:      offset,
+		BeforeID:    beforeID,
+		AfterID:     afterID,
+	})
 	if err != nil {
 		Error(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 
 	Success(c, result)
+}
+
+// parseLogCursor 解析日志游标参数：空串/"0" 表示未指定，负数或非数字报错
+func parseLogCursor(raw string) (int64, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("invalid cursor: %s", raw)
+	}
+	return v, nil
 }
 
 // GetExecutionNodes 获取执行节点状态
@@ -666,8 +706,15 @@ func (h *WorkflowHandler) StreamExecution(c *gin.Context) {
 	defer h.service.UnsubscribeEvents(events)
 
 	// 回放内存环形缓冲区中的近期日志（支持断线重连，事件流为 at-least-once，
-	// 重连可能收到少量重复日志，前端按时间戳去重即可）
-	for _, data := range h.service.RecentExecutionLogs(id) {
+	// 重连可能收到少量重复日志，前端按 id/时间戳去重即可）
+	//
+	// after_id：断线重连时客户端带上「已收到的最大日志 id」，只回放缺口，
+	// 避免每次重连都把最近 1000 条重复推送（重连风暴下链路带宽的主要浪费）。
+	afterID, cursorErr := strconv.ParseInt(c.Query("after_id"), 10, 64)
+	if cursorErr != nil || afterID < 0 {
+		afterID = 0
+	}
+	for _, data := range h.service.RecentExecutionLogsSince(id, afterID) {
 		payload, _ := json.Marshal(data)
 		c.Writer.Write([]byte("event: execution.log\ndata: "))
 		c.Writer.Write(payload)

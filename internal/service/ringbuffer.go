@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"sync"
 )
 
@@ -43,6 +44,51 @@ func (r *LogRingBuffer) Recent(execID int64) []map[string]interface{} {
 	out := make([]map[string]interface{}, len(buf))
 	copy(out, buf)
 	return out
+}
+
+// Since 返回指定执行缓冲中 id 大于 afterID 的日志副本（按追加顺序）。
+// afterID <= 0 等价于 Recent（客户端未带游标）。用于单执行 SSE 流断线重连时
+// 只回放缺口，避免每次重连都把最近 1000 条重复推送一遍。
+// 条目里没有可用 id（旧数据未带 id 字段）时按「無法判定」处理，保守保留——
+// 宁可重复也不能漏（前端按 id 去重）。
+func (r *LogRingBuffer) Since(execID int64, afterID int64) []map[string]interface{} {
+	if r == nil {
+		return nil
+	}
+	all := r.Recent(execID)
+	if afterID <= 0 {
+		return all
+	}
+	out := make([]map[string]interface{}, 0, len(all))
+	for _, entry := range all {
+		if id, ok := ringEntryID(entry); ok && id <= afterID {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// ringEntryID 从缓冲区条目中取日志 id（可能为 int64/int/int32/float64，
+// 或 json 反序列化后的 float64）
+func ringEntryID(entry map[string]interface{}) (int64, bool) {
+	if entry == nil {
+		return 0, false
+	}
+	switch v := entry["id"].(type) {
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	case int32:
+		return int64(v), true
+	case float64:
+		return int64(v), true
+	case json.Number:
+		n, err := v.Int64()
+		return n, err == nil
+	}
+	return 0, false
 }
 
 // Remove 删除指定执行的缓冲区（执行结束时调用；幂等，未创建过缓冲也安全）。
