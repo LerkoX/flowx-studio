@@ -13,6 +13,8 @@ import {
   frameLayout,
   nodeRectOf,
   syncNodeRects,
+  FRAME_COMPENSATION_PAD_CAP,
+  FRAME_COMPENSATION_TITLE_CAP,
   FRAME_MIN_PAD_PX,
   FRAME_PAD,
   FRAME_TITLE_H,
@@ -273,8 +275,11 @@ describe('frameLayout（缩放到极小时的视觉留白）', () => {
     expect(lHalf).toMatchObject({ left: 100, top: 200, width: 400, height: 300 })
   })
 
-  it('缩到 zoom=0.0694 时按屏幕像素下限抬高留白，且仍 ⊇ 缓存矩形', () => {
-    const zoom = 0.0694
+  it('缩到 zoom=0.1 时按屏幕像素下限抬高留白（未触封顶），且仍 ⊇ 缓存矩形', () => {
+    // 旧用例用 zoom=0.0694；补偿封顶（FRAME_COMPENSATION_PAD_CAP=66）后
+    // 6/0.0694≈86 已超上限，改用未触顶的 zoom=0.1（6/0.1=60 ≤ 66），
+    // 屏幕 6px 下限断言全部保持原语义
+    const zoom = 0.1
     const l = frameLayout(frame, zoom)
     // 缓存包围盒已含 FRAME_PAD：节点边缘到框边缘的屏幕留白必须 ≥ FRAME_MIN_PAD_PX
     const nodeLeft = frame.x + FRAME_PAD
@@ -288,6 +293,30 @@ describe('frameLayout（缩放到极小时的视觉留白）', () => {
     )
     // 标题带同样按屏幕像素下限抬高
     expect((nodeTop - l.top) * zoom).toBeGreaterThanOrEqual(FRAME_MIN_PAD_PX - 1e-6)
+    // 补偿只增不减：绘制矩形恒包含缓存包围盒（因此也包含全部成员节点）
+    expect(l.left).toBeLessThanOrEqual(frame.x)
+    expect(l.top).toBeLessThanOrEqual(frame.y)
+    expect(l.left + l.width).toBeGreaterThanOrEqual(frame.x + frame.w)
+    expect(l.top + l.height).toBeGreaterThanOrEqual(frame.y + frame.h)
+    // 标题仍落在框内
+    expect(l.titleX).toBeGreaterThan(l.left)
+    expect(l.titleY).toBeGreaterThan(l.top)
+    expect(l.titleY).toBeLessThan(frame.y + FRAME_TITLE_H)
+  })
+
+  it('深 zoom（0.05）补偿封顶生效：绘制矩形有界、恒 ⊇ 缓存矩形、标题仍在框内', () => {
+    // 封顶前 pad = 6/0.05 = 120、band = 20/0.05 = 400，会无限放大；封顶后
+    // pad = 66 / band = 100 → 框需求上限 100+66+32 = 198 < 组间间隙（208/220）
+    const zoom = 0.05
+    const l = frameLayout(frame, zoom)
+    // 外扩恰好停在封顶值（不再随 1/zoom 增长）
+    expect(l.left).toBeCloseTo(frame.x - (FRAME_COMPENSATION_PAD_CAP - FRAME_PAD), 6)
+    expect(l.top).toBeCloseTo(frame.y - (FRAME_COMPENSATION_TITLE_CAP - FRAME_TITLE_H), 6)
+    expect(l.width).toBeCloseTo(frame.w + (FRAME_COMPENSATION_PAD_CAP - FRAME_PAD) * 2, 6)
+    expect(l.height).toBeCloseTo(
+      frame.h + (FRAME_COMPENSATION_TITLE_CAP - FRAME_TITLE_H) + (FRAME_COMPENSATION_PAD_CAP - FRAME_PAD),
+      6,
+    )
     // 补偿只增不减：绘制矩形恒包含缓存包围盒（因此也包含全部成员节点）
     expect(l.left).toBeLessThanOrEqual(frame.x)
     expect(l.top).toBeLessThanOrEqual(frame.y)

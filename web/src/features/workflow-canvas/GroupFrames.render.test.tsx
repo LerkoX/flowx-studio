@@ -44,7 +44,10 @@ vi.mock('@xyflow/react', async () => {
   }
 })
 
-import GroupFrames, { FRAME_MIN_PAD_PX } from './GroupFrames'
+import GroupFrames, {
+  FRAME_COMPENSATION_PAD_CAP,
+  FRAME_MIN_PAD_PX,
+} from './GroupFrames'
 
 /** 内部节点形状（nodeLookup 里的对象）：measured + internals.positionAbsolute */
 const internalNode = (id: string, x: number, y: number, w: number, h: number) => ({
@@ -132,21 +135,22 @@ describe('GroupFrames（组件）', () => {
     act(() => root.render(<GroupFrames groups={GROUPS} />))
     const atOne = frameBoxes(container, 1, 0, 0)[0]
 
-    // 只改视口（zoom 到 0.0694 = 把 1.7 万 px 宽的大图塞进视口的量级）
-    act(() => flow.setViewport({ x: 43.68, y: 196.9, zoom: 0.0694 }))
-    const atTiny = frameBoxes(container, 0.0694, 43.68, 196.9)[0]
+    // 只改视口（zoom=0.1：屏幕像素下限补偿生效且未触封顶的档位；
+    // 旧用例的 0.0694 在补偿封顶（PAD_CAP=66）后 6/zoom 超上限，6px 断言不再成立）
+    act(() => flow.setViewport({ x: 62.9, y: 283.7, zoom: 0.1 }))
+    const atTiny = frameBoxes(container, 0.1, 62.9, 283.7)[0]
 
     // 包围盒本身不变（绘制矩形只多出「屏幕像素下限」那一圈补偿）：
-    // 把补偿量还原后应与 zoom=1 时完全一致
-    const padFlow = Math.max(32, FRAME_MIN_PAD_PX / 0.0694)
+    // 把补偿量还原后应与 zoom=1 时完全一致（公式与 frameLayout 同口径）
+    const padFlow = Math.max(32, Math.min(FRAME_MIN_PAD_PX / 0.1, FRAME_COMPENSATION_PAD_CAP))
     const bboxLeft = atTiny.left + (padFlow - 32)
     expect(bboxLeft).toBeCloseTo(atOne.left, 6)
     expect(atTiny.width - (padFlow - 32) * 2).toBeCloseTo(atOne.width, 6)
-    // 但绘制时按屏幕像素下限补足了留白（否则 32 flow px 只有 2px）
+    // 但绘制时按屏幕像素下限补足了留白（否则 32 flow px 只有 3.2px）
     const node = { x: 6485, y: -2836, w: 706, h: 2647 }
-    expect((node.x - atTiny.left) * 0.0694).toBeGreaterThanOrEqual(FRAME_MIN_PAD_PX - 1e-6)
+    expect((node.x - atTiny.left) * 0.1).toBeGreaterThanOrEqual(FRAME_MIN_PAD_PX - 1e-6)
     expect(
-      (atTiny.left + atTiny.width - (node.x + node.w)) * 0.0694,
+      (atTiny.left + atTiny.width - (node.x + node.w)) * 0.1,
     ).toBeGreaterThanOrEqual(FRAME_MIN_PAD_PX - 1e-6)
     expect(contains(atTiny, node)).toBe(true)
   })

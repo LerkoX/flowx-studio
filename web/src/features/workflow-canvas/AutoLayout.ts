@@ -17,10 +17,12 @@ const NODE_HEIGHT = 100
 const RANK_SEP = 64
 const NODE_SEP = 28
 
-// 分组内边距：与 GroupFrames 的 PAD/TITLE_H 对齐（顶部多留标题胶囊高度），
-// 使 ELK 算出的组边界与前端按成员位置画的框基本一致
-const GROUP_PAD_SIDE = 20
-const GROUP_PAD_TOP = 50
+// 分组内边距：与 GroupFrames 的画框口径精确对齐（AutoLayout.ts 与 GroupFrames.tsx
+// 的数值是一对契约，不得单方面改动）——FRAME_PAD(32) 为左右/底部内边距，顶部
+// 再加标题带（FRAME_PAD + FRAME_TITLE_H = 32 + 40 = 72）。ELK compound 的
+// 包围盒从此与前端按成员位置画的框一致，组边界不会小于 GroupFrames 的框。
+const GROUP_PAD_SIDE = 32
+const GROUP_PAD_TOP = 72
 
 // 内嵌 UI 组件时节点卡片的额外占位（内边距 + 边框 + 间距）
 const WIDGET_PAD_X = 28
@@ -509,8 +511,12 @@ export const COMPACT_LAYOUT_BASE_VIEWPORT = { width: 1440, height: 800 }
  * 即「紧凑化结果必须能以可读 zoom 一屏装下」。固定值仍可通过 spanCap 参数覆盖。
  */
 export const COMPACT_LAYOUT_MAX_SPAN = 6000
-/** 块间距：必须大于 GroupFrames 的两侧内边距(32×2) + 标题高度(40)，否则分组框相撞 */
-export const COMPACT_LAYOUT_BLOCK_GAP = 120
+/**
+ * 块间距：≥ GroupFrames 补偿封顶后的框需求上限（band 100 + pad 66 + PAD 32 =
+ * 198，见 GroupFrames 的 FRAME_COMPENSATION_*_CAP），也大于 ELK 分组图的组间
+ * 成员间隙（同层 104 + 组 padding 72/32 = 208）——任何 zoom 下分组框互不重叠。
+ */
+export const COMPACT_LAYOUT_BLOCK_GAP = 208
 /** 折行时块内尝试的目标纵横比候选（择优，不是硬约束） */
 const COMPACT_BLOCK_ASPECT_CANDIDATES = [1, 1.5, 2.2, 3.2, 4.6] as const
 
@@ -1026,11 +1032,26 @@ async function layoutWithElk(
     // 全局分层且坐标输出在根坐标系；布局后成员坐标是组内相对值，需累加
     // 祖先偏移拍平回绝对坐标
     rootLayoutOptions['elk.hierarchyHandling'] = 'INCLUDE_CHILDREN'
+    // 组间空间必须容纳 GroupFrames 画出的框（PAD 32 + TITLE 40 + PAD 32）：
+    // 同层相邻（LR=上下 / TB=左右）取 nodeNode=104，层间相邻取 betweenLayers=144。
+    // 仅分组图覆盖：扁平图保持 28/64 不变。成员级间隙（104+72+32=208 纵向 /
+    // 144+32+32=208+ 横向）恒大于框的两侧占用，分组框互不重叠。
+    rootLayoutOptions['elk.spacing.nodeNode'] = '104'
+    rootLayoutOptions['elk.layered.spacing.nodeNodeBetweenLayers'] = '144'
     graph.children = [
       ...validGroups.map((g) => ({
         id: `__group__${g.id}`,
         layoutOptions: {
           'elk.padding': `[top=${GROUP_PAD_TOP},left=${GROUP_PAD_SIDE},bottom=${GROUP_PAD_SIDE},right=${GROUP_PAD_SIDE}]`,
+          // INCLUDE_CHILDREN 下 root 的 layoutOptions 不穿透 compound：
+          // 组内层间距会掉到 ELK 默认 20px（配置的 64 未生效，卡片贴死），
+          // 必须逐层重声明整套间距（与 root 扁平图的口径一致）。
+          'elk.spacing.nodeNode': '28',
+          'elk.layered.spacing.nodeNodeBetweenLayers': '64',
+          'elk.spacing.edgeNode': '24',
+          'elk.spacing.edgeEdge': '12',
+          'elk.layered.spacing.edgeNodeBetweenLayers': '24',
+          'elk.layered.spacing.edgeEdgeBetweenLayers': '12',
         },
         children: g.nodeIds.map(leafOf),
       })),

@@ -13,6 +13,14 @@ export const FRAME_TITLE_H = 40
 export const FRAME_MIN_PAD_PX = 6
 export const FRAME_MIN_TITLE_BAND_PX = 20
 
+// 补偿封顶：MIN_PX / zoom 随 zoom→0 无限放大，相邻分组的框会互相重叠、
+// 框线穿过节点卡片。封顶后「框需求上限」= band + pad + FRAME_PAD
+// ≤ 100 + 66 + 32 = 198 flow px，小于 AutoLayout 分组图的组间间隙
+//（纵向 208 / 横向 220，与 AutoLayout 的 GROUP_PAD/组间间距是一对契约）
+// → 任何 zoom 下分组框互不重叠。
+export const FRAME_COMPENSATION_TITLE_CAP = 100
+export const FRAME_COMPENSATION_PAD_CAP = 66
+
 // 既无实测尺寸也无声明尺寸时的估算口径：
 // 与 AutoLayout.nodeSize 完全一致（ui 配置占位），避免「框按 220×100 估、
 // 节点按 ui 配置渲染」的口径差——旧实现里 FALLBACK 远小于真实节点，
@@ -202,13 +210,18 @@ export interface FrameLayout {
  *
  * 缓存里的包围盒只含固定的 FRAME_PAD / FRAME_TITLE_H；这里再按当前 zoom 补足
  * 「屏幕像素下限」——缩到 zoom=0.07 时 32 flow px 仅 2px，靠这一层把视觉留白
- * 抬到 ≥ FRAME_MIN_PAD_PX 屏幕像素。补偿只增不减，因此绘制矩形恒 ⊇ 缓存矩形
- * ⊇ 全部成员节点的实测矩形。
+ * 抬到 ≥ FRAME_MIN_PAD_PX 屏幕像素；深 zoom（≤0.06/≤0.2）下补偿封顶在
+ * FRAME_COMPENSATION_PAD_CAP / FRAME_COMPENSATION_TITLE_CAP，避免 1/zoom
+ * 补偿无限放大导致相邻分组框重叠（框需求上限 198 < 组间间隙 208/220）。
+ * 补偿只增不减，因此绘制矩形恒 ⊇ 缓存矩形 ⊇ 全部成员节点的实测矩形。
  */
 export function frameLayout(f: GroupFrame, zoom: number): FrameLayout {
   const safeZoom = zoom > 0 ? zoom : 1
-  const pad = Math.max(FRAME_PAD, FRAME_MIN_PAD_PX / safeZoom)
-  const band = Math.max(FRAME_TITLE_H, FRAME_MIN_TITLE_BAND_PX / safeZoom)
+  const pad = Math.max(FRAME_PAD, Math.min(FRAME_MIN_PAD_PX / safeZoom, FRAME_COMPENSATION_PAD_CAP))
+  const band = Math.max(
+    FRAME_TITLE_H,
+    Math.min(FRAME_MIN_TITLE_BAND_PX / safeZoom, FRAME_COMPENSATION_TITLE_CAP),
+  )
   const extraX = pad - FRAME_PAD
   const extraTop = band - FRAME_TITLE_H
   const left = f.x - extraX
