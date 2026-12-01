@@ -301,6 +301,12 @@ func expandWorkflowConfig(configYAML string, lookup func(name string) (*model.No
 		}
 
 		expanded.Executor = execName
+		// YAML 里显式写的 `name`（画布节点标题）优先：展开器的默认值只是
+		// 节点包 displayName，会让一张图里多个同包节点全叫「Vibe Coding (pi)」。
+		// 空名保持展开默认值（编写时没写标题就沿用节点包名）。
+		if title := strings.TrimSpace(nodeCfg.Name); title != "" {
+			expanded.Name = title
+		}
 		cfg.Nodes[nodeName] = *expanded
 	}
 
