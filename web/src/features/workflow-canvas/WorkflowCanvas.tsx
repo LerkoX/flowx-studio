@@ -7,6 +7,7 @@ import {
   useNodesState,
   useEdgesState,
   useReactFlow,
+  useStoreApi,
   ReactFlowProvider,
   type Node,
   type Edge,
@@ -16,6 +17,13 @@ import GlowNode from '@/components/GlowNode'
 import TerminalNode from '@/components/TerminalNode'
 import GradientEdge from '@/components/GradientEdge'
 import { autoLayout, type LayoutDegradedReason } from './AutoLayout'
+import {
+  CANVAS_MAX_ZOOM,
+  CANVAS_MIN_ZOOM,
+  MULTI_SELECTION_KEY_CODES,
+  canvasFitPadding,
+  viewportForContent,
+} from './canvasViewport'
 import { useWorkflowStore } from '@/stores/workflowStore'
 import { useExecutionStore, selectActiveRun } from '@/stores/executionStore'
 import { syncCanvasStatusesFromExecutionNodes, selectExecutionAndSync } from './executionSelection'
@@ -340,7 +348,7 @@ function WorkflowCanvasInner({
         reason === 'timeout'
           ? en
             ? 'Graph layout timed out — showing an estimated layout.'
-            : '自动布局超时（5s），已降级为估算布局；可切换布局方向或收缩/展开节点重试'
+            : '自动布局超时，已降级为估算布局；可切换布局方向或收缩/展开节点重试'
           : en
             ? 'Graph layout failed — showing an estimated layout.'
             : '自动布局失败，已降级为估算布局（图结构本身已正确解析）',
@@ -375,8 +383,45 @@ function WorkflowCanvasInner({
   // 请求一次实测重排的信号：入场/退场 stagger 动画期间实测重排被跳过，
   // 动画结束后靠它再触发一次（此时尺寸已稳定，不能只清 key 等状态变化）
   const [layoutEpoch, setLayoutEpoch] = useState(0)
-  const { fitView, setCenter, getZoom } = useReactFlow()
+  const { fitView, setCenter, getZoom, setViewport, getNodesBounds } = useReactFlow()
+  const flowStore = useStoreApi()
+  const isMobile = useIsMobile()
+  // isMobile 经 ref 读取：取景回调保持稳定引用（否则跨断点时解析 effect 依赖变化会重跑整图）
+  const isMobileRef = useRef(isMobile)
+  isMobileRef.current = isMobile
   const [, setSelectedNode] = useState<string | null>(null)
+
+  /**
+   * 把全部节点放进视口（取景）。
+   *
+   * 优先用实测包围盒自行算 zoom 并在 [minZoom, maxZoom] 内 clamp 后 setViewport：
+   * 内置 fitView 在内容超宽（如 16970px 的降级布局）时会被 minZoom 夹住，
+   * 夹住后仍然居中，就会把两侧边缘节点留在视口外（E2E round3 的 25/48 节点不可见）。
+   * 失败（jsdom 无视口尺寸 / 节点未测量）时退回 fitView。
+   */
+  const fitCanvasToContent = useCallback(
+    (duration = 500) => {
+      const padding = canvasFitPadding(isMobileRef.current)
+      try {
+        const { width, height } = flowStore.getState()
+        const bounds = getNodesBounds(nodesRef.current)
+        const viewport = viewportForContent(
+          bounds,
+          { width, height },
+          { padding, minZoom: CANVAS_MIN_ZOOM, maxZoom: CANVAS_MAX_ZOOM },
+        )
+        if (viewport) {
+          setViewport(viewport, { duration })
+          return
+        }
+      } catch (err) {
+        // 取景失败不能影响画布：静默退回内置 fitView
+        console.warn('[canvas] fit to content failed, falling back to fitView:', err)
+      }
+      fitView({ padding, duration })
+    },
+    [fitView, getNodesBounds, setViewport, flowStore],
+  )
   // 精确选择器订阅：避免 store 中无关字段变化触发整个画布重渲染
   const currentWorkflow = useWorkflowStore((s) => s.currentWorkflow)
   const nodeStatuses = useWorkflowStore((s) => s.nodeStatuses)
@@ -842,7 +887,7 @@ function WorkflowCanvasInner({
             staggerTimers.push(
               setTimeout(() => {
                 if (cancelled) return
-                fitView({ padding: 0.08, duration: 500 })
+                fitCanvasToContent(500)
               }, 360),
             )
           }, Math.max(lastAddDelay + 500, lastRemoveDone > 0 ? lastRemoveDone + 400 : 0)),
@@ -1651,14 +1696,14 @@ function WorkflowCanvasInner({
     setSelectedNode(node.id)
   }, [])
 
-  const isMobile = useIsMobile()
-
   // 一键收缩/展开所有节点：实测尺寸重排是异步的（内容变化 → ResizeObserver →
-  // dimension change → dagre 重排），延迟 fitView 等重排落定后再适配视野
+  // dimension change → dagre 重排），延迟取景等重排落定后再适配视野。
+  // 取景走 fitCanvasToContent（自行 clamp）：收缩后内容变小 / 大图降级布局超宽时，
+  // 内置 fitView 会被 minZoom 夹住而把边缘节点留在视口外（E2E round3）
   const handleToggleAllNodes = useCallback(() => {
     setNodesCollapsed(!nodesCollapsed)
-    setTimeout(() => fitView({ padding: isMobile ? 0.05 : 0.08, duration: 500 }), 450)
-  }, [nodesCollapsed, setNodesCollapsed, fitView, isMobile])
+    setTimeout(() => fitCanvasToContent(500), 450)
+  }, [nodesCollapsed, setNodesCollapsed, fitCanvasToContent])
 
   return (
     <div className="w-full h-full relative">
@@ -1671,9 +1716,10 @@ function WorkflowCanvasInner({
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         fitView
-        fitViewOptions={{ padding: isMobile ? 0.05 : 0.08 }}
-        minZoom={0.1}
-        maxZoom={2}
+        fitViewOptions={{ padding: canvasFitPadding(isMobile) }}
+        // 0.02：降级布局的大图可达 ~1.7 万 px 宽，0.1 下 fitView 被夹住会丢节点
+        minZoom={CANVAS_MIN_ZOOM}
+        maxZoom={CANVAS_MAX_ZOOM}
         nodesDraggable={mode === 'edit'}
         nodesConnectable={false}
         // 选中恒开（预览态也一样）：选中是**视图级反馈**而非编辑能力——
@@ -1686,6 +1732,11 @@ function WorkflowCanvasInner({
         panOnScroll={true}
         panOnDrag={true}
         selectionOnDrag={false}
+        // 多选键位：同时接受 Shift / Control / Meta。
+        // xyflow 默认在 Linux/Windows 上只认 Control（Shift 是框选键），但本画布
+        // selectionOnDrag=false（Shift 不承担框选），所以 Shift+点击 可以安全地
+        // 复用为多选键——否则 E2E 用 Shift+点击 只能选中 1 个节点。
+        multiSelectionKeyCode={[...MULTI_SELECTION_KEY_CODES]}
         className="canvas-background"
       >
         {/* 星空点阵背景 */}

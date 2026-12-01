@@ -87,6 +87,8 @@ export interface AutoLayoutOptions {
   nodeSizeOverride?: Size
   /** ELK 布局的兜底超时（毫秒）：超时后降级为估算布局，避免画布永久卡在旧位置 */
   timeoutMs?: number
+  /** 降级布局单条「带」的最大交叉轴跨度（px），默认 DEGRADED_LAYOUT_MAX_SPAN */
+  degradedMaxSpan?: number
 }
 
 /** 布局降级原因：timeout=ELK 超时未返回；layout-error=ELK 抛错/worker 崩溃 */
@@ -97,19 +99,78 @@ export interface AutoLayoutResult {
   edges: Edge[]
   /** 出现时表示本次结果的坐标来自估算布局（不是 ELK），调用方可据此提示/跳过落地 */
   degraded?: LayoutDegradedReason
+  /** 本次实际采用的 ELK 超时阈值（毫秒）：降级提示文案与诊断用 */
+  timeoutMs: number
 }
 
 // ELK 布局超时护栏：worker 挂起（或极大数据量）时 `elk.layout()` 可能永不 resolve，
 // 早期版本没有任何超时，画布会永久停在上一次的布局上（节点挤成一团且无任何提示）。
-// 5s 已远高于正常大图（200 节点）的布局耗时（几十~几百 ms）
+// 小幅图 5s 已远高于正常耗时（几十~几百 ms），但大图（实测 46 节点 + 9 个 subgraph
+// 的 compound 布局）在低配机/worker 争抢时会超过 5s——硬编码 5s 会把本来能算完的
+// 大图直接降级成估算布局（E2E round3），因此按规模自适应放宽。
 export const AUTO_LAYOUT_TIMEOUT_MS = 5000
+/** 大图（节点数 > AUTO_LAYOUT_LARGE_GRAPH_NODES）的基础超时 */
+export const AUTO_LAYOUT_TIMEOUT_LARGE_MS = 20000
+/** 自适应超时的上限：再大也不让首屏等超过这个值 */
+export const AUTO_LAYOUT_TIMEOUT_MAX_MS = 30000
+/** 超过这个节点数即视为大图（compound/跨组边的布局成本显著上升） */
+export const AUTO_LAYOUT_LARGE_GRAPH_NODES = 40
+
+/**
+ * 按图规模估算 ELK 布局的超时阈值（毫秒）。
+ *
+ * - ≤40 节点：基础 5s，边数超阈值时按 20ms/边 轻微放宽（最多到 2×基础）；
+ * - >40 节点：基础 20s，超出部分按 200ms/节点 + 40ms/边 递增加宽，上限 30s。
+ *
+ * 说明：ELK layered + INCLUDE_CHILDREN 的复杂度介于 O(N log N) 与 O(N²) 之间，
+ * 这里用线性近似即可——目标是「不误杀」，而不是精确预估耗时。
+ */
+export function autoLayoutTimeoutMs(nodeCount: number, edgeCount = 0): number {
+  const extraEdges = Math.max(0, edgeCount - AUTO_LAYOUT_LARGE_GRAPH_NODES)
+  if (nodeCount <= AUTO_LAYOUT_LARGE_GRAPH_NODES) {
+    return Math.min(
+      AUTO_LAYOUT_TIMEOUT_MS * 2,
+      AUTO_LAYOUT_TIMEOUT_MS + extraEdges * 20,
+    )
+  }
+  const overNodes = nodeCount - AUTO_LAYOUT_LARGE_GRAPH_NODES
+  return Math.min(
+    AUTO_LAYOUT_TIMEOUT_MAX_MS,
+    AUTO_LAYOUT_TIMEOUT_LARGE_MS + overNodes * 200 + extraEdges * 40,
+  )
+}
 
 /** 布局超时错误（可识别类型：调用方/日志据此区分超时与真实布局错误） */
 export class LayoutTimeoutError extends Error {
+  readonly timeoutMs: number
+
   constructor(timeoutMs: number) {
     super(`ELK layout timed out after ${timeoutMs}ms`)
     this.name = 'LayoutTimeoutError'
+    this.timeoutMs = timeoutMs
   }
+}
+
+// 同一张图的降级告警只打一次：布局会在每次节点尺寸变化（实测重排 / 收缩展开）
+// 时重试，超时告警会成串刷屏（46 节点大图一次解析实测触发 3~5 次）。
+// 签名用「节点数 + 边数 + 节点 id 排序后的轻量哈希」区分不同的图。
+const warnedLayoutGraphs = new Set<string>()
+const MAX_WARNED_LAYOUT_GRAPHS = 16
+
+function graphSignature(nodes: Node[], edges: Edge[]): string {
+  const ids = nodes.map((n) => n.id).sort()
+  let hash = 5381
+  for (const id of ids) {
+    for (let i = 0; i < id.length; i++) hash = ((hash << 5) + hash + id.charCodeAt(i)) | 0
+  }
+  return `${ids.length}:${edges.length}:${hash}`
+}
+
+function warnDegradedOnce(signature: string, message: string, err: unknown): void {
+  if (warnedLayoutGraphs.has(signature)) return
+  if (warnedLayoutGraphs.size >= MAX_WARNED_LAYOUT_GRAPHS) warnedLayoutGraphs.clear()
+  warnedLayoutGraphs.add(signature)
+  console.warn(message, err)
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -142,9 +203,11 @@ export async function autoLayout(
   edges: Edge[],
   options: AutoLayoutOptions = {}
 ): Promise<AutoLayoutResult> {
-  const timeoutMs = options.timeoutMs ?? AUTO_LAYOUT_TIMEOUT_MS
+  // 超时按图规模自适应：46 节点 / 9 分组的 compound 布局在 5s 硬超时下会误降级
+  const timeoutMs = options.timeoutMs ?? autoLayoutTimeoutMs(nodes.length, edges.length)
   try {
-    return await layoutWithElk(nodes, edges, options, timeoutMs)
+    const result = await layoutWithElk(nodes, edges, options, timeoutMs)
+    return { ...result, timeoutMs }
   } catch (err) {
     // 布局失败不能炸掉整张图：降级为估算布局（分层网格），由调用方决定是否提示。
     // 早期版本把这条错误冒泡到「图解析」的 catch，用户看到的是「图语法错误」
@@ -153,48 +216,74 @@ export async function autoLayout(
       err instanceof LayoutTimeoutError || (err as Error | null)?.name === 'LayoutTimeoutError'
         ? 'timeout'
         : 'layout-error'
-    console.warn(`[autoLayout] falling back to estimated layout (${degraded}):`, err)
-    return { ...estimateLayout(nodes, edges, options), degraded }
+    // 同一张图只警告一次（布局在尺寸变化时会重试，否则刷屏）
+    warnDegradedOnce(
+      graphSignature(nodes, edges),
+      `[autoLayout] falling back to estimated layout (${degraded}, timeout=${timeoutMs}ms):`,
+      err,
+    )
+    return { ...estimateLayout(nodes, edges, options), degraded, timeoutMs }
   }
 }
 
 /**
- * 估算布局（降级路径）：按最长路径分层 + 层内顺序排布，不做交叉优化也不路由连线。
+ * 降级布局（估算布局）的紧凑化：单条「带」的交叉轴跨度上限（px）。
  *
- * 目标是「ELK 不可用时画布仍可见、可操作、可再重试」，而不是与 ELK 竞争质量：
- * 节点按有向边分层（环上节点归入最后一层），层内按原始顺序纵向/横向排开。
+ * 降级路径不能把画布拉成一条超长带：46 节点 / 9 分组的图整图分层时，同一层的
+ * 几十个节点会排成 16970px 宽的长带（E2E round3 实测），即使 minZoom 再小，
+ * 首屏也只剩缩略像素。超宽的层必须折行成多行，让降级结果接近一个紧凑矩形。
  */
-export function estimateLayout(
-  nodes: Node[],
-  edges: Edge[],
-  options: AutoLayoutOptions = {},
-): { nodes: Node[]; edges: Edge[] } {
-  const { direction = 'TB', nodeSizeOverride } = options
-  const sizeOf = (node: Node): Size => nodeSizeOverride ?? nodeSize(node)
-  const ids = new Set(nodes.map((n) => n.id))
+export const DEGRADED_LAYOUT_MAX_SPAN = 2400
 
+// 降级布局的紧凑间距（比 ELK 正常间距更紧：降级只求「看得全、点得到」）
+const DEGRADED_NODE_SEP = 20
+const DEGRADED_RANK_SEP = 40
+
+/** 单个「块」（一个 subgraph 或未分组节点）在局部坐标系里的排布结果 */
+interface BlockPlacement {
+  positions: Map<string, { x: number; y: number }>
+  width: number
+  height: number
+}
+
+/**
+ * 块内紧凑分层：最长路径分层（环上节点归入末层），层内顺序保持声明序，
+ * 单行交叉轴跨度超过 spanLimit 时折行——折出来的多行在主轴方向顺次排开。
+ */
+function placeBlock(
+  memberIds: string[],
+  edges: Edge[],
+  direction: 'TB' | 'LR',
+  sizeById: Map<string, Size>,
+  spanLimit: number,
+): BlockPlacement {
+  const mainOf = (s: Size) => (direction === 'LR' ? s.width : s.height)
+  const crossOf = (s: Size) => (direction === 'LR' ? s.height : s.width)
+
+  // 只用块内边分层：跨块边（如起止节点 → 组内节点）不参与本块层划分
+  const ids = new Set(memberIds)
   const indegree = new Map<string, number>()
-  const success: Record<string, string[]> = {}
-  for (const n of nodes) {
-    indegree.set(n.id, 0)
-    success[n.id] = []
+  const success = new Map<string, string[]>()
+  for (const id of memberIds) {
+    indegree.set(id, 0)
+    success.set(id, [])
   }
   for (const e of edges) {
     if (!ids.has(e.source) || !ids.has(e.target) || e.source === e.target) continue
-    success[e.source].push(e.target)
+    success.get(e.source)!.push(e.target)
     indegree.set(e.target, (indegree.get(e.target) ?? 0) + 1)
   }
 
   // 最长路径分层（Kahn），环上残留节点统一补到最后一层
   const layer = new Map<string, number>()
-  const queue = nodes.filter((n) => (indegree.get(n.id) ?? 0) === 0).map((n) => n.id)
+  const queue = memberIds.filter((id) => (indegree.get(id) ?? 0) === 0)
   const expanded = new Set(queue)
   for (const id of queue) layer.set(id, 0)
   let cursor = 0
   while (cursor < queue.length) {
     const id = queue[cursor++]
     const current = layer.get(id) ?? 0
-    for (const next of success[id] ?? []) {
+    for (const next of success.get(id) ?? []) {
       layer.set(next, Math.max(layer.get(next) ?? 0, current + 1))
       const left = (indegree.get(next) ?? 1) - 1
       indegree.set(next, left)
@@ -205,45 +294,124 @@ export function estimateLayout(
     }
   }
   let maxLayer = 0
-  for (const n of nodes) {
-    if (!layer.has(n.id)) layer.set(n.id, 0)
-    maxLayer = Math.max(maxLayer, layer.get(n.id) ?? 0)
+  for (const id of memberIds) {
+    if (!layer.has(id)) layer.set(id, 0)
+    maxLayer = Math.max(maxLayer, layer.get(id) ?? 0)
   }
   // 环上节点（Kahn 无法展开）统一补到最后一层，避免与入口节点叠在原点
-  for (const n of nodes) if (!expanded.has(n.id)) layer.set(n.id, maxLayer)
+  for (const id of memberIds) if (!expanded.has(id)) layer.set(id, maxLayer)
 
-  // 层内顺序：保持输入顺序（Mermaid 声明序），空层不占位
   const byLayer = new Map<number, string[]>()
-  for (const n of nodes) {
-    const l = layer.get(n.id) ?? 0
+  for (const id of memberIds) {
+    const l = layer.get(id) ?? 0
     const bucket = byLayer.get(l)
-    if (bucket) bucket.push(n.id)
-    else byLayer.set(l, [n.id])
+    if (bucket) bucket.push(id)
+    else byLayer.set(l, [id])
   }
-  const sizeById = new Map(nodes.map((n) => [n.id, sizeOf(n)]))
-  const orderedLayers = [...byLayer.entries()].sort((a, b) => a[0] - b[0])
 
   const positions = new Map<string, { x: number; y: number }>()
-  let offset = 0
-  for (const [, memberIds] of orderedLayers) {
-    const sizes = memberIds.map((id) => sizeById.get(id)!)
-    const maxW = Math.max(...sizes.map((s) => s.width), NODE_WIDTH)
-    const maxH = Math.max(...sizes.map((s) => s.height), NODE_HEIGHT)
-    if (direction === 'LR') {
-      let y = 0
-      memberIds.forEach((id, i) => {
-        positions.set(id, { x: offset, y })
-        y += sizes[i].height + NODE_SEP
-      })
-      offset += maxW + RANK_SEP
-    } else {
-      let x = 0
-      memberIds.forEach((id, i) => {
-        positions.set(id, { x, y: offset })
-        x += sizes[i].width + NODE_SEP
-      })
-      offset += maxH + RANK_SEP
+  let mainOffset = 0
+  let crossMax = 0
+
+  for (const [, layerIds] of [...byLayer.entries()].sort((a, b) => a[0] - b[0])) {
+    // 层内折行：按交叉轴跨度切分（至少一行一节点，保证超宽单节点不丢）
+    const rows: string[][] = []
+    let row: string[] = []
+    let span = 0
+    for (const id of layerIds) {
+      const cross = crossOf(sizeById.get(id)!)
+      const nextSpan = row.length === 0 ? cross : span + DEGRADED_NODE_SEP + cross
+      if (row.length > 0 && nextSpan > spanLimit) {
+        rows.push(row)
+        row = []
+        span = 0
+      }
+      span = row.length === 0 ? cross : span + DEGRADED_NODE_SEP + cross
+      row.push(id)
     }
+    if (row.length > 0) rows.push(row)
+
+    for (const ids0 of rows) {
+      let crossOffset = 0
+      let rowMain = 0
+      for (const id of ids0) {
+        const size = sizeById.get(id)!
+        positions.set(id, {
+          x: Math.round(direction === 'LR' ? mainOffset : crossOffset),
+          y: Math.round(direction === 'LR' ? crossOffset : mainOffset),
+        })
+        crossOffset += crossOf(size) + DEGRADED_NODE_SEP
+        rowMain = Math.max(rowMain, mainOf(size))
+      }
+      crossMax = Math.max(crossMax, crossOffset - DEGRADED_NODE_SEP)
+      mainOffset += rowMain + DEGRADED_RANK_SEP
+    }
+  }
+
+  const mainExtent = Math.max(0, mainOffset - DEGRADED_RANK_SEP)
+  return {
+    positions,
+    width: direction === 'LR' ? mainExtent : crossMax,
+    height: direction === 'LR' ? crossMax : mainExtent,
+  }
+}
+
+/**
+ * 估算布局（降级路径）：分块紧凑分层 + 层内折行，不做交叉优化也不路由连线。
+ *
+ * 目标是「ELK 不可用时画布仍紧凑可读、可操作、可再重试」，而不是与 ELK 竞争质量：
+ * - 有 subgraph 时每组成一块（块内按内部边分层），块与块按「带」流动排布
+ *   （沿交叉轴铺满一条带再换下一条带）；整图分层会把各组的节点混在同一层
+ *   排成超长带（16970px 的实测事故）；
+ * - 单行交叉轴跨度超过 DEGRADED_LAYOUT_MAX_SPAN 时折行，结果近似紧凑矩形；
+ * - 节点按有向边分层（环上节点归入最后一层），层内按原始顺序排开。
+ */
+export function estimateLayout(
+  nodes: Node[],
+  edges: Edge[],
+  options: AutoLayoutOptions = {},
+): { nodes: Node[]; edges: Edge[] } {
+  const { direction = 'TB', nodeSizeOverride, groups } = options
+  const spanLimit = Math.max(NODE_WIDTH, options.degradedMaxSpan ?? DEGRADED_LAYOUT_MAX_SPAN)
+  const sizeOf = (node: Node): Size => nodeSizeOverride ?? nodeSize(node)
+  const sizeById = new Map(nodes.map((n) => [n.id, sizeOf(n)]))
+
+  // 分块：一个节点只归入首个包含它的组（与 ELK compound 分支同一口径）
+  const blocks: string[][] = []
+  const claimed = new Set<string>()
+  for (const g of groups ?? []) {
+    const ids = g.nodeIds.filter((id) => sizeById.has(id) && !claimed.has(id))
+    for (const id of ids) claimed.add(id)
+    if (ids.length > 0) blocks.push(ids)
+  }
+  const rest = nodes.map((n) => n.id).filter((id) => !claimed.has(id))
+  if (rest.length > 0) blocks.push(rest)
+
+  // 块排布：块按「带」流动排布——先沿交叉轴铺（TB 向右 / LR 向下），
+  // 超出 spanLimit 就换一条带（主轴顺次推进）。单列堆叠会让 9 个分组变成
+  // 一条 6400px 高的长柱，流动排布后同样是紧凑矩形。
+  const positions = new Map<string, { x: number; y: number }>()
+  let bandCross = 0 // 当前带内已占用的交叉轴长度
+  let bandMain = 0 // 当前带的高度/宽度（= 块主轴尺寸的最大值）
+  let bandBase = 0 // 当前带的主轴起点
+  const placeAt = (id: string, local: { x: number; y: number }, cross: number, base: number) => {
+    positions.set(id, {
+      x: Math.round(direction === 'LR' ? local.x + base : local.x + cross),
+      y: Math.round(direction === 'LR' ? local.y + cross : local.y + base),
+    })
+  }
+  for (const block of blocks) {
+    const placed = placeBlock(block, edges, direction, sizeById, spanLimit)
+    const blockMain = direction === 'LR' ? placed.width : placed.height
+    const blockCross = direction === 'LR' ? placed.height : placed.width
+    if (bandCross > 0 && bandCross + DEGRADED_NODE_SEP + blockCross > spanLimit) {
+      bandBase += bandMain + DEGRADED_RANK_SEP
+      bandCross = 0
+      bandMain = 0
+    }
+    for (const [id, local] of placed.positions) placeAt(id, local, bandCross, bandBase)
+    bandCross += blockCross + DEGRADED_NODE_SEP
+    bandMain = Math.max(bandMain, blockMain)
   }
 
   return {
