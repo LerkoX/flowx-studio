@@ -30,6 +30,9 @@ interface ExecutionState {
   executionNodes: ExecutionNode[]
   executionLog: ExecutionLog[]
   logsTotal: number
+  // 因内存上限被裁掉（含实时缓冲区溢出）的日志条数，供 UI 显式提示「已省略 N 条」。
+  // 语义变化：日志面板不再保证「从第一条起全都在」，但绝不静默丢——计数始终可见
+  droppedFromFront: number
   loadingHistory: boolean
   // 执行历史分页（下拉懒加载）：total 为后端总数，page 为已加载到的页码
   executionsTotal: number
@@ -71,6 +74,19 @@ interface ExecutionState {
 // 日志分页大小：初始加载最后 300 条，向上滚动时按 300 条一页懒加载更旧的日志
 const LOG_PAGE_SIZE = 300
 
+// 实时日志环形窗口容量（P0）：executionLog 只保留最近 MAX_LIVE_LOGS 条，
+// 更早的从头部裁掉并计入 droppedFromFront。没有上限时 [...old, ...batch] 的
+// 追加会退化成 O(n²)，几小时长跑直接把页面拖死
+export const MAX_LIVE_LOGS = 2000
+
+// 实时缓冲区上限：SSE 爆发式推送（如循环节点刷屏）时缓冲可能堆积，
+// 超出即丢弃最早的条目并计数（下一次 flush 计入 droppedFromFront）
+export const MAX_BUFFERED_LOGS = 5000
+
+// 用户手工「加载更早日志」后允许的窗口上限：实时裁剪不会吃掉刚加载的历史，
+// 但总保留量仍有硬上限，避免手工翻页把内存重新撑爆
+export const MAX_RETAINED_LOGS = 10000
+
 // 执行历史分页大小：下拉滚动到底时按 50 条一页懒加载更早的执行
 const EXECUTION_PAGE_SIZE = 50
 
@@ -82,6 +98,8 @@ let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null
 const REALTIME_LOG_FLUSH_MS = 150
 let realtimeLogBuffer: unknown[] = []
 let realtimeLogTimer: ReturnType<typeof setTimeout> | null = null
+// 缓冲区因超限丢弃的条数（尚未计入 state，flush 时一次性落账）
+let bufferedDropCount = 0
 
 export const useExecutionStore = create<ExecutionState>((set, get) => {
   // 立即将缓冲区中的实时日志落进 state；在替换/清空 executionLog 的操作前调用，
@@ -91,13 +109,30 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
       clearTimeout(realtimeLogTimer)
       realtimeLogTimer = null
     }
-    if (realtimeLogBuffer.length === 0) return
+    const droppedInBuffer = bufferedDropCount
+    bufferedDropCount = 0
+    if (realtimeLogBuffer.length === 0) {
+      if (droppedInBuffer > 0) {
+        set((state) => ({ droppedFromFront: state.droppedFromFront + droppedInBuffer }))
+      }
+      return
+    }
     const batch = realtimeLogBuffer.map(normalizeLog)
     realtimeLogBuffer = []
-    set((state) => ({
-      executionLog: [...state.executionLog, ...batch],
-      logsTotal: state.logsTotal + batch.length,
-    }))
+    set((state) => {
+      const appended = state.executionLog.concat(batch)
+      // 环形窗口：正常长跑裁到 MAX_LIVE_LOGS；若用户手工加载过更早的分页，
+      // 以「追加前的长度」为下限（封顶 MAX_RETAINED_LOGS），避免刚加载的历史
+      // 被下一批实时日志裁掉；两种情况都保持「窗口 = 最新 N 条」的语义，
+      // 因此 loadOlderLogs 的 offset = executionLog.length 依旧成立
+      const keep = Math.min(Math.max(MAX_LIVE_LOGS, state.executionLog.length), MAX_RETAINED_LOGS)
+      const overflow = appended.length - keep
+      return {
+        executionLog: overflow > 0 ? appended.slice(overflow) : appended,
+        logsTotal: state.logsTotal + batch.length,
+        droppedFromFront: state.droppedFromFront + Math.max(0, overflow) + droppedInBuffer,
+      }
+    })
   }
 
   return {
@@ -116,6 +151,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
   executionNodes: [],
   executionLog: [],
   logsTotal: 0,
+  droppedFromFront: 0,
   loadingHistory: false,
   loadingNodes: false,
   loadingLogs: false,
@@ -129,21 +165,33 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
   },
 
   loadExecutions: async (workflowId) => {
+    // 面板折叠/展开会重新挂载 ExecutionContextBar 并重调本方法。已翻过多页时
+    // 不能整表替换回第 1 页（那会把已加载的第 2..N 页丢掉，返回时列表突然变短）；
+    // 改为「第 1 页增量合并 + 保留已加载页码」
+    const prev = get()
+    const preservePages =
+      prev.executionsWorkflowId === workflowId && prev.executionsPage > 1 && prev.executions.length > 0
     set({ loadingHistory: true })
     try {
       const resp = await getExecutions({ workflow_id: Number(workflowId), page: 1, page_size: EXECUTION_PAGE_SIZE })
       if (resp.code === 200 && resp.data) {
-        const executions = (resp.data.items || []).map(normalizeExecution)
-        const selectedId = get().selectedExecutionId
+        const firstPage = (resp.data.items || []).map(normalizeExecution)
+        const state = get()
+        // 合并时保留已加载的后续分页，且以最新拉回的第 1 页为准（含刚跑完的新执行）
+        const firstPageIds = new Set(firstPage.map((e) => e.id))
+        const executions = preservePages
+          ? [...firstPage, ...state.executions.filter((e) => !firstPageIds.has(e.id))]
+          : firstPage
+        const selectedId = state.selectedExecutionId
         const selectedExecution = selectedId
-          ? executions.find((e) => e.id === selectedId) || get().selectedExecution
-          : get().selectedExecution
+          ? executions.find((e) => e.id === selectedId) || state.selectedExecution
+          : state.selectedExecution
         set({
           executions,
           selectedExecution,
           loadingHistory: false,
           executionsTotal: resp.data.total ?? executions.length,
-          executionsPage: 1,
+          executionsPage: preservePages ? state.executionsPage : 1,
           executionsWorkflowId: workflowId,
         })
       }
@@ -188,9 +236,18 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
   selectExecution: async (id) => {
     // 切换执行实例前落盘缓冲日志，避免 flush 晚于日志重载而串数据
     flushRealtimeLogs()
-    set({ selectedExecutionId: id, selectedExecution: null, selectedExecutionYaml: null, loadingSelected: true })
+    const switching = get().selectedExecutionId !== id
+    set({
+      selectedExecutionId: id,
+      selectedExecution: null,
+      selectedExecutionYaml: null,
+      loadingSelected: true,
+      // 切到新执行时清空上一执行的日志窗口与省略计数：运行中的执行走 live 分支
+      // 不重载日志，不清的话 A 的日志会原样留在 B 的视图里（串台）
+      ...(switching ? { executionLog: [], logsTotal: 0, droppedFromFront: 0 } : null),
+    })
     if (!id) {
-      set({ executionNodes: [], executionLog: [], loadingSelected: false })
+      set({ executionNodes: [], executionLog: [], logsTotal: 0, droppedFromFront: 0, loadingSelected: false })
       return
     }
     // 正在实时执行的实例：日志由 SSE 逐条推送，此时若从 DB 重载，
@@ -269,7 +326,8 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
       }
       if (resp.code === 200 && resp.data) {
         const logs = (resp.data.items || []).map(normalizeLog).reverse()
-        set({ executionLog: logs, logsTotal: resp.data.total, loadingLogs: false })
+        // 重新载入尾页 = 日志窗口重建，省略计数随之清零（否则「已省略 N 条」会虚报）
+        set({ executionLog: logs, logsTotal: resp.data.total, droppedFromFront: 0, loadingLogs: false })
       }
     } catch (error) {
       set({ loadingLogs: false })
@@ -316,16 +374,20 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
 
   startExecution: (id, workflowId) => {
     flushRealtimeLogs()
-    set({
+    set((state) => ({
       isExecuting: true,
       runningExecutionId: id,
       runningWorkflowId: workflowId ? String(workflowId) : null,
       selectedExecutionId: id,
       executionLog: [],
       logsTotal: 0,
+      droppedFromFront: 0,
       executionNodes: [],
       liveLogGapExecutionId: null,
-    })
+      // 新执行立即进历史列表（置顶占位）：execution.started 是全局事件、前端故意
+      // 忽略，不占位的话本次运行在下拉历史里看不到，必须刷新页面才出现
+      executions: upsertExecutionHead(state, id, workflowId),
+    }))
   },
 
   stopExecution: () =>
@@ -402,6 +464,12 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
 
   appendRealtimeLog: (entry) => {
     realtimeLogBuffer.push(entry)
+    // 缓冲区也必须有界：flush 周期内爆发式推送时不能无限堆数组
+    if (realtimeLogBuffer.length > MAX_BUFFERED_LOGS) {
+      const overflow = realtimeLogBuffer.length - MAX_BUFFERED_LOGS
+      realtimeLogBuffer = realtimeLogBuffer.slice(overflow)
+      bufferedDropCount += overflow
+    }
     if (!realtimeLogTimer) {
       realtimeLogTimer = setTimeout(flushRealtimeLogs, REALTIME_LOG_FLUSH_MS)
     }
@@ -431,7 +499,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
 
   clearLogs: () => {
     flushRealtimeLogs()
-    set({ executionLog: [], logsTotal: 0 })
+    set({ executionLog: [], logsTotal: 0, droppedFromFront: 0 })
   },
 
   exportLogs: (format) => {
@@ -470,6 +538,34 @@ function normalizeMetadata(value: unknown): Record<string, unknown> | undefined 
     }
   }
   return typeof value === 'object' ? (value as Record<string, unknown>) : undefined
+}
+
+// 新执行的列表占位（data §2.4a）：execution.started 是全局事件、前端故意忽略，
+// 新执行若不就地插入，历史下拉里看不到本次运行，必须刷新页面才出现。
+// 仅当列表确实属于该流水线时插入，避免把 A 的占用塞进 B 的历史下拉。
+function upsertExecutionHead(
+  state: Pick<ExecutionState, 'executions' | 'executionsWorkflowId'>,
+  id: string,
+  workflowId?: string,
+): ExecutionStatus[] {
+  const wfId = workflowId ? String(workflowId) : null
+  if (wfId && state.executionsWorkflowId && state.executionsWorkflowId !== wfId) {
+    return state.executions
+  }
+  const now = new Date()
+  const placeholder: ExecutionStatus = {
+    id,
+    workflowId: wfId ?? '',
+    status: 'pending',
+    trigger: 'manual',
+    startedAt: now,
+    durationMs: 0,
+    createdAt: now,
+  }
+  if (state.executions.some((e) => e.id === id)) {
+    return state.executions.map((e) => (e.id === id ? { ...e, ...placeholder, metadata: e.metadata } : e))
+  }
+  return [placeholder, ...state.executions]
 }
 
 function normalizeExecution(item: unknown): ExecutionStatus {

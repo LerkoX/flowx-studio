@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Loader2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { NodeWidgetHandle, NodeWidgetMount, NodeWidgetProps } from '@/types/nodeWidget'
+import { BoundedCache } from '@/services/boundedCache'
 
 /**
  * ModuleNodeWidget — 节点自定义 UI 组件宿主（module 模式）。
@@ -14,8 +15,19 @@ import type { NodeWidgetHandle, NodeWidgetMount, NodeWidgetProps } from '@/types
  * 加载或运行出错时显示警示条，不影响节点卡片其余部分。
  */
 
-// 模块级加载缓存：同一 bundle URL 只加载一次（画布上同包多实例共享）
-const moduleCache = new Map<string, Promise<NodeWidgetMount>>()
+// 模块级加载缓存（有界 LRU）：同一 bundle URL 只加载一次（画布上同包多实例共享）。
+// URL 带 ?v=updatedAt，节点包每更新一次就多一个键，故必须有上限 + 淘汰（audit §1.4）
+const MODULE_CACHE_LIMIT = 50
+const moduleCache = new BoundedCache<string, Promise<NodeWidgetMount>>(MODULE_CACHE_LIMIT)
+
+// 同一底层 bundle（忽略 ?v= 查询串）的旧版本条目在当前版本入缓存时清掉：
+// 已挂载组件的 mount 由组件自身持有，删缓存项不影响它，只是不再长期驻留旧模块
+function pruneOtherVersions(url: string) {
+  const base = url.split('?')[0]
+  for (const key of moduleCache.keys()) {
+    if (key !== url && key.split('?')[0] === base) moduleCache.delete(key)
+  }
+}
 
 // 序列化加载队列：IIFE 通过全局槽位注册 mount，并发加载会串扰，故串行执行
 let loadQueue: Promise<NodeWidgetMount> | null = null
@@ -77,6 +89,7 @@ export function loadWidgetBundle(url: string): Promise<NodeWidgetMount> {
   const promise = prev.catch(() => undefined).then(() => doLoad(url))
   loadQueue = promise
   moduleCache.set(url, promise)
+  pruneOtherVersions(url)
   // 失败时清除缓存，允许后续重试
   promise.catch(() => moduleCache.delete(url))
   return promise

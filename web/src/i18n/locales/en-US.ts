@@ -181,6 +181,9 @@ export default {
     manualScroll: 'Manual scroll',
     loadedCount: 'Loaded {{loaded}} / {{total}}',
     lineCount: '{{count}} lines',
+    omittedCount: '{{count}} older lines omitted (memory cap) — load older logs to see them',
+    omittedShort: '{{count}} omitted',
+    windowedHint: '{{count}} more loaded lines above — click or scroll up to show',
     outputContent: 'Output',
   },
   node: {

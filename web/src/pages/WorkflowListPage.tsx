@@ -48,6 +48,12 @@ interface WorkflowListCache {
 
 let listCache: WorkflowListCache | null = null
 
+// 缓存上限：每个 Workflow 对象都带 yamlConfig 全文，长会话内累积上百条会白占内存。
+// 只保留最近 4 页（200 条），并把分页游标一并回退到该边界——
+// 否则返回列表后「下一页」会跳过被裁掉的条目，列表出现空洞
+const LIST_CACHE_MAX_PAGES = 4
+const LIST_CACHE_MAX_ITEMS = LIST_CACHE_MAX_PAGES * PAGE_SIZE
+
 const EMPTY_STATS: WorkflowStats = { total: 0, running: 0, success: 0, failed: 0, cancelled: 0 }
 
 // 事件里 workflow_id 为数字，工作流 id 在 JSON 里同样是数字，统一转字符串比较
@@ -205,13 +211,15 @@ export default function WorkflowListPage() {
     // loadPage 仅在 filters 变化时换引用，与 filtersKey 同步变化
   }, [filtersKey, loadPage, cached])
 
-  // 数据 / 过滤条件变化时写回缓存（滚动位置取最近一次 onScroll 记录值）
+  // 数据 / 过滤条件变化时写回缓存（滚动位置取最近一次 onScroll 记录值）；
+  // 超过上限时截断已加载列表并回退分页游标，保证缓存有界且无空洞
   useEffect(() => {
+    const truncated = workflows.length > LIST_CACHE_MAX_ITEMS
     listCache = {
-      workflows,
+      workflows: truncated ? workflows.slice(0, LIST_CACHE_MAX_ITEMS) : workflows,
       total,
-      page: pageRef.current,
-      hasMore: hasMoreRef.current,
+      page: truncated ? LIST_CACHE_MAX_PAGES : pageRef.current,
+      hasMore: truncated ? LIST_CACHE_MAX_ITEMS < total : hasMoreRef.current,
       filters,
       searchInput,
       scrollTop: scrollTopRef.current,

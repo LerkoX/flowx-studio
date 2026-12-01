@@ -18,35 +18,48 @@ type ValueKind = 'json' | 'long' | 'short'
 const LONG_TEXT_THRESHOLD = 120
 
 /**
- * 返回值分类：
- * - 对象/数组或可解析为对象/数组的 JSON 文本 → 格式化 + 语法高亮
+ * 返回值分类（只做很便宜的形态判断）：
+ * - 对象/数组，或形如 JSON 对象的文本 → 标记 json
  * - 长文本 → 等宽自动换行
  * - 其余短文本 → 直接展示
+ *
+ * 真正的 JSON.parse / pretty-stringify 移到弹窗打开时（见 formatValue）：
+ * 节点输出可能是 transcript 级别的巨大 JSON，渲染期对每个 key 都做
+ * parse + stringify 会随每次渲染重复付出 O(size) 的开销
  */
-function classifyValue(value: unknown): { kind: ValueKind; formatted: string } {
-  if (value === null || value === undefined) return { kind: 'short', formatted: String(value) }
-  if (typeof value === 'object') {
-    return { kind: 'json', formatted: JSON.stringify(value, null, 2) }
-  }
+function classifyKind(value: unknown): ValueKind {
+  if (value === null || value === undefined) return 'short'
+  if (typeof value === 'object') return 'json'
   const raw = String(value)
   const trimmed = raw.trim()
   if (
     (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
     (trimmed.startsWith('[') && trimmed.endsWith(']'))
   ) {
+    return 'json'
+  }
+  if (raw.length > LONG_TEXT_THRESHOLD || raw.includes('\n')) return 'long'
+  return 'short'
+}
+
+/** 弹窗打开时才做格式化；声明为 json 但解析失败时降级为长文本展示 */
+function formatValue(value: unknown, kind: ValueKind): { kind: ValueKind; text: string } {
+  if (value === null || value === undefined) return { kind: 'short', text: String(value) }
+  if (kind !== 'json') return { kind, text: String(value) }
+  if (typeof value === 'object') {
     try {
-      const parsed: unknown = JSON.parse(trimmed)
-      if (parsed !== null && typeof parsed === 'object') {
-        return { kind: 'json', formatted: JSON.stringify(parsed, null, 2) }
-      }
+      return { kind: 'json', text: JSON.stringify(value, null, 2) }
     } catch {
-      // 非 JSON，按文本处理
+      return { kind: 'long', text: String(value) }
     }
   }
-  if (raw.length > LONG_TEXT_THRESHOLD || raw.includes('\n')) {
-    return { kind: 'long', formatted: raw }
+  const raw = String(value)
+  try {
+    const parsed: unknown = JSON.parse(raw.trim())
+    return { kind: 'json', text: JSON.stringify(parsed, null, 2) }
+  } catch {
+    return { kind: 'long', text: raw }
   }
-  return { kind: 'short', formatted: raw }
 }
 
 /**
@@ -57,13 +70,19 @@ function classifyValue(value: unknown): { kind: ValueKind; formatted: string } {
  */
 export default function OutputExplorer({ outputs, compact = false }: OutputExplorerProps) {
   const { t } = useTranslation()
+  // 渲染期只算 key 与类型（便宜操作）；格式化推迟到弹窗打开时
   const entries = useMemo(
-    () => Object.entries(outputs).map(([key, value]) => ({ key, ...classifyValue(value) })),
+    () => Object.entries(outputs).map(([key, value]) => ({ key, kind: classifyKind(value) })),
     [outputs]
   )
   const [listExpanded, setListExpanded] = useState(false)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const selected = entries.find((e) => e.key === selectedKey)
+  // 仅在选中项/输出变化时格式化一次（不对每个 key 都 stringify）
+  const detail = useMemo(
+    () => (selected ? formatValue(outputs[selected.key], selected.kind) : null),
+    [selected, outputs]
+  )
 
   if (entries.length === 0) return null
 
@@ -154,12 +173,12 @@ export default function OutputExplorer({ outputs, compact = false }: OutputExplo
                       <span className="font-mono text-sm text-white/80 truncate">{selected.key}</span>
                       <span
                         className={`flex-shrink-0 rounded px-1.5 py-0.5 text-[10px] leading-tight ${
-                          selected.kind === 'json'
+                          detail?.kind === 'json'
                             ? 'bg-emerald-500/15 text-emerald-400/80'
                             : 'bg-white/5 text-white/30'
                         }`}
                       >
-                        {selected.kind === 'json' ? 'json' : 'text'}
+                        {detail?.kind === 'json' ? 'json' : 'text'}
                       </span>
                     </div>
                     <button
@@ -172,11 +191,11 @@ export default function OutputExplorer({ outputs, compact = false }: OutputExplo
 
                   {/* 值内容 */}
                   <div className="flex-1 overflow-y-auto p-4">
-                    {selected.kind === 'json' ? (
-                      <JsonViewer code={selected.formatted} />
+                    {detail && detail.kind === 'json' ? (
+                      <JsonViewer code={detail.text} />
                     ) : (
                       <pre className="whitespace-pre-wrap break-all font-mono text-xs leading-relaxed text-white/70">
-                        {selected.formatted}
+                        {detail?.text}
                       </pre>
                     )}
                   </div>

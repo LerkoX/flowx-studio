@@ -181,6 +181,9 @@ export default {
     manualScroll: '手动滚动',
     loadedCount: '已加载 {{loaded}} / 共 {{total}} 条',
     lineCount: '{{count}} 条',
+    omittedCount: '更早的 {{count}} 条日志已省略（内存上限），可继续加载历史',
+    omittedShort: '已省略 {{count}} 条',
+    windowedHint: '上方还有 {{count}} 条已加载日志，点此或上翻显示',
     outputContent: '输出内容',
   },
   node: {

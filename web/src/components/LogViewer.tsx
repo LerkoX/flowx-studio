@@ -18,11 +18,16 @@ interface LogSegment {
   logs: ExecutionLog[]
 }
 
+/** 伪虚拟化窗口：默认只渲染最近这么多行，上翻触顶时按同一步长继续展开 */
+const RENDER_WINDOW = 1500
+
 export default function LogViewer() {
   const { t } = useTranslation()
   // 精确选择器订阅：执行期间 store 高频更新，避免无关字段变化重渲染日志列表
   const executionLog = useExecutionStore((s) => s.executionLog)
   const logsTotal = useExecutionStore((s) => s.logsTotal)
+  const droppedFromFront = useExecutionStore((s) => s.droppedFromFront)
+  const selectedExecutionId = useExecutionStore((s) => s.selectedExecutionId)
   const loadingOlder = useExecutionStore((s) => s.loadingOlder)
   const loadingLogs = useExecutionStore((s) => s.loadingLogs)
   const executionNodes = useExecutionStore((s) => s.executionNodes)
@@ -31,6 +36,9 @@ export default function LogViewer() {
   const loadOlderLogs = useExecutionStore((s) => s.loadOlderLogs)
   const scrollRef = useRef<HTMLDivElement>(null)
   const [userScrolled, setUserScrolled] = useState(false)
+  // 渲染窗口大小（行数）：默认 RENDER_WINDOW，仅当用户滚到顶部时扩大，
+  // 避免上千行日志每次 flush 全量重建 DOM
+  const [renderLimit, setRenderLimit] = useState(RENDER_WINDOW)
   // prepend 旧日志后保持视口停留在原内容的滚动补偿标记
   const prependPendingRef = useRef(false)
   const prevDistFromBottomRef = useRef(0)
@@ -42,11 +50,24 @@ export default function LogViewer() {
     [executionLog, logFilter.levels]
   )
 
+  // 切执行时重置渲染窗口（新执行的日志从尾部重新算起）
+  useEffect(() => {
+    setRenderLimit(RENDER_WINDOW)
+  }, [selectedExecutionId])
+
+  // 窗口内可见的日志（时间正序的尾巴）。更早的行仍在 executionLog 里，
+  // 上翻时逐步释放；已被 store 裁掉的则由 droppedFromFront 提示
+  const visibleLogs = useMemo(
+    () => (filteredLogs.length > renderLimit ? filteredLogs.slice(-renderLimit) : filteredLogs),
+    [filteredLogs, renderLimit]
+  )
+  const hiddenCount = filteredLogs.length - visibleLogs.length
+
   // 按节点维度分段拼接：时间正序下节点名变化即开启新段，
   // 每段以节点名称作为标题，段内为该节点的连续日志
   const segments = useMemo(() => {
     const segs: LogSegment[] = []
-    for (const log of filteredLogs) {
+    for (const log of visibleLogs) {
       const last = segs[segs.length - 1]
       if (last && last.nodeName === log.nodeName) {
         last.logs.push(log)
@@ -55,11 +76,11 @@ export default function LogViewer() {
       }
     }
     return segs
-  }, [filteredLogs])
+  }, [visibleLogs])
 
   const hasMore = executionLog.length < logsTotal
 
-  // 日志变化时：prepend 旧日志 → 按「距底部距离不变」做滚动补偿；
+  // 日志变化时：prepend 旧日志 / 扩大渲染窗口 → 按「距底部距离不变」做滚动补偿；
   // 否则在自动滚动开启且用户未上翻时滚到底部
   useEffect(() => {
     const el = scrollRef.current
@@ -72,7 +93,15 @@ export default function LogViewer() {
     if (logFilter.autoScroll && !userScrolled) {
       el.scrollTop = el.scrollHeight
     }
-  }, [filteredLogs, logFilter.autoScroll, userScrolled])
+  }, [visibleLogs, renderLimit, logFilter.autoScroll, userScrolled])
+
+  // 上翻触顶：先释放内存里还未渲染的更早行（扩大窗口），窗口耗尽后再向服务端
+  // 懒加载更早的分页。两者都先记下「距底部距离」，渲染后由上面的 effect 补偿
+  const expandWindow = useCallback((el: HTMLDivElement) => {
+    prependPendingRef.current = true
+    prevDistFromBottomRef.current = el.scrollHeight - el.scrollTop
+    setRenderLimit((n) => n + RENDER_WINDOW)
+  }, [])
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current
@@ -80,13 +109,18 @@ export default function LogViewer() {
     const { scrollTop, scrollHeight, clientHeight } = el
     const isNearBottom = scrollHeight - scrollTop - clientHeight < 50
     setUserScrolled(!isNearBottom)
-    // 滚动到顶部附近时懒加载更旧的日志
-    if (scrollTop < 40 && hasMore && !loadingOlder) {
-      prependPendingRef.current = true
-      prevDistFromBottomRef.current = scrollHeight - scrollTop
+
+    if (scrollTop >= 40) return
+    if (hiddenCount > 0) {
+      expandWindow(el)
+      return
+    }
+    // 滚动到顶部附近时懒加载更旧的日志（同时把窗口撑开一页，让新到日志立即可见）
+    if (hasMore && !loadingOlder) {
+      expandWindow(el)
       loadOlderLogs()
     }
-  }, [hasMore, loadingOlder, loadOlderLogs])
+  }, [expandWindow, hasMore, hiddenCount, loadingOlder, loadOlderLogs])
 
   // 节点过滤选项：优先用执行节点列表（完整），其次从已加载日志中提取
   const nodeOptions = useMemo(() => {
@@ -185,6 +219,13 @@ export default function LogViewer() {
         onScroll={handleScroll}
         className="flex-1 overflow-y-auto px-3 py-2"
       >
+        {/* 顶部省略提示：被 store 环形窗口裁掉的部分绝不静默丢，显式告知并给加载入口 */}
+        {droppedFromFront > 0 && (
+          <div className="mb-1 px-2 py-1.5 rounded-lg bg-amber-400/10 border border-amber-400/20
+                          text-[11px] text-amber-200/80">
+            {t('logs.omittedCount', { count: droppedFromFront })}
+          </div>
+        )}
         {/* 顶部懒加载指示 */}
         {loadingOlder && (
           <div className="text-center py-2 text-white/40 text-xs">{t('logs.loadingOlder')}</div>
@@ -193,16 +234,26 @@ export default function LogViewer() {
           <button
             onClick={() => {
               const el = scrollRef.current
-              if (el) {
-                prependPendingRef.current = true
-                prevDistFromBottomRef.current = el.scrollHeight - el.scrollTop
-              }
+              if (el) expandWindow(el)
               loadOlderLogs()
             }}
             className="w-full text-center py-1.5 mb-1 text-[11px] text-indigo-300/70
                        hover:text-indigo-300 hover:bg-white/5 rounded-lg transition-colors"
           >
             {t('logs.loadOlder', { count: logsTotal - executionLog.length })}
+          </button>
+        )}
+        {/* 窗口外仍有已加载日志：上翻即可显示（不丢数据，只是暂不渲染） */}
+        {hiddenCount > 0 && (
+          <button
+            onClick={() => {
+              const el = scrollRef.current
+              if (el) expandWindow(el)
+            }}
+            className="w-full text-center py-1.5 mb-1 text-[11px] text-white/40
+                       hover:text-white/60 hover:bg-white/5 rounded-lg transition-colors"
+          >
+            {t('logs.windowedHint', { count: hiddenCount })}
           </button>
         )}
 
@@ -238,8 +289,16 @@ export default function LogViewer() {
             {logFilter.autoScroll ? t('logs.autoScroll') : t('logs.manualScroll')}
           </button>
         </div>
-        <span>
-          {t('logs.loadedCount', { loaded: executionLog.length, total: logsTotal })}
+        <span className="flex items-center gap-2">
+          {droppedFromFront > 0 && (
+            <span className="text-amber-300/70">
+              {t('logs.omittedShort', { count: droppedFromFront })}
+            </span>
+          )}
+          {hiddenCount > 0 && (
+            <span className="text-white/30">{t('logs.windowedHint', { count: hiddenCount })}</span>
+          )}
+          <span>{t('logs.loadedCount', { loaded: executionLog.length, total: logsTotal })}</span>
         </span>
       </div>
     </div>
