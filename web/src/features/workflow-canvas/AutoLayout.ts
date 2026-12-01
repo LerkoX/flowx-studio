@@ -244,8 +244,8 @@ export async function autoLayout(
  * 跨度限制按节点实际尺度自适应（degradedSpanLimit）：估算尺寸下 ≈2400
  *（10 卡/行），实测大卡片下等比放大，折行口径不变。
  */
-// 降级布局的紧凑间距（比 ELK 正常间距更紧：降级只求「看得全、点得到」）
-const DEGRADED_NODE_SEP = 20
+// 降级布局的主轴（层间）间距：交叉轴（层内）已统一改用 MIN_NODE_GAP（32），
+// 与布局出口的最小间距校正同一口径，避免先折行再被推开把跨度预算顶破
 const DEGRADED_RANK_SEP = 40
 
 /**
@@ -337,6 +337,9 @@ function placeBlock(
   const positions = new Map<string, { x: number; y: number }>()
   let mainOffset = 0
   let crossMax = 0
+  // 层内间距直接用最小间距地板：旧值 DEGRADED_NODE_SEP(20) 会被布局出口的
+  // 最小间距校正再推开，折行预算就与最终尺寸不符（降级跨度验收线被突破）
+  const gap = MIN_NODE_GAP
 
   for (const [, layerIds] of [...byLayer.entries()].sort((a, b) => a[0] - b[0])) {
     // 层内折行：按交叉轴跨度切分（至少一行一节点，保证超宽单节点不丢）
@@ -345,13 +348,13 @@ function placeBlock(
     let span = 0
     for (const id of layerIds) {
       const cross = crossOf(sizeById.get(id)!)
-      const nextSpan = row.length === 0 ? cross : span + DEGRADED_NODE_SEP + cross
+      const nextSpan = row.length === 0 ? cross : span + gap + cross
       if (row.length > 0 && nextSpan > spanLimit) {
         rows.push(row)
         row = []
         span = 0
       }
-      span = row.length === 0 ? cross : span + DEGRADED_NODE_SEP + cross
+      span = row.length === 0 ? cross : span + gap + cross
       row.push(id)
     }
     if (row.length > 0) rows.push(row)
@@ -365,10 +368,10 @@ function placeBlock(
           x: Math.round(direction === 'LR' ? mainOffset : crossOffset),
           y: Math.round(direction === 'LR' ? crossOffset : mainOffset),
         })
-        crossOffset += crossOf(size) + DEGRADED_NODE_SEP
+        crossOffset += crossOf(size) + gap
         rowMain = Math.max(rowMain, mainOf(size))
       }
-      crossMax = Math.max(crossMax, crossOffset - DEGRADED_NODE_SEP)
+      crossMax = Math.max(crossMax, crossOffset - gap)
       mainOffset += rowMain + DEGRADED_RANK_SEP
     }
   }
@@ -430,21 +433,28 @@ export function estimateLayout(
     const placed = placeBlock(block, edges, direction, sizeById, spanLimit)
     const blockMain = direction === 'LR' ? placed.width : placed.height
     const blockCross = direction === 'LR' ? placed.height : placed.width
-    if (bandCross > 0 && bandCross + DEGRADED_NODE_SEP + blockCross > spanLimit) {
-      bandBase += bandMain + DEGRADED_RANK_SEP
+    // 块间距用分组框级别的间隙：降级路径旧值 DEGRADED_NODE_SEP(20)/RANK_SEP(40)
+    // 小于 GroupFrames 的两侧内边距+标题高度，分组框会相撞；与紧凑化路径统一取
+    // COMPACT_LAYOUT_BLOCK_GAP（布局出口的块级分离也就不必再二次推开）
+    if (bandCross > 0 && bandCross + COMPACT_LAYOUT_BLOCK_GAP + blockCross > spanLimit) {
+      bandBase += bandMain + COMPACT_LAYOUT_BLOCK_GAP
       bandCross = 0
       bandMain = 0
     }
     for (const [id, local] of placed.positions) placeAt(id, local, bandCross, bandBase)
-    bandCross += blockCross + DEGRADED_NODE_SEP
+    bandCross += blockCross + COMPACT_LAYOUT_BLOCK_GAP
     bandMain = Math.max(bandMain, blockMain)
   }
 
+  const positioned = nodes.map((node) => {
+    const p = positions.get(node.id) ?? { x: 0, y: 0 }
+    return { ...node, position: { x: Math.round(p.x), y: Math.round(p.y) } }
+  })
+
   return {
-    nodes: nodes.map((node) => {
-      const p = positions.get(node.id) ?? { x: 0, y: 0 }
-      return { ...node, position: { x: Math.round(p.x), y: Math.round(p.y) } }
-    }),
+    // 降级路径的块内/块间间距与紧凑化路径同一口径（MIN_NODE_GAP / BLOCK_GAP），
+    // 出口的最小间距校正作为兜底（自定义尺寸等异常输入）
+    nodes: applyLayoutMinGap(positioned, blocks, sizeOf),
     // 估算布局不路由连线：清掉旧 routePoints，让 GradientEdge 回退贝塞尔曲线
     edges: edges.map((edge) => {
       const data = { ...(edge.data ?? {}) } as Record<string, unknown>
@@ -503,6 +513,147 @@ export const COMPACT_LAYOUT_MAX_SPAN = 6000
 export const COMPACT_LAYOUT_BLOCK_GAP = 120
 /** 折行时块内尝试的目标纵横比候选（择优，不是硬约束） */
 const COMPACT_BLOCK_ASPECT_CANDIDATES = [1, 1.5, 2.2, 3.2, 4.6] as const
+
+/**
+ * 节点间最小间隙（px）——布局出口的最小间距校正目标。
+ *
+ * 紧凑化折行（foldBlock/shelfPack）与降级网格曾把间距压到 20px，
+ * 而节点卡片自带 6px 光晕 + 3px 双层边框：20px 的通道视觉上只剩几像素。
+ * exec 2110 / workflow 323 实测「加载视频」(486×779) 与「保存视频」(326×479)
+ * 斜对角只隔 20px，x 方向还互相重叠 120px，画布上看就是两张卡压在一起。
+ */
+export const MIN_NODE_GAP = 32
+
+/**
+ * 布局出口的节点最小间距校正（迭代分离）：任意两卡只要在**某一轴**留出
+ * minGap 即视为分离充分；不足时沿「需要推开的量更小」的那一轴双向对推
+ *（重心守恒，整图不会整体漂移）。只改位置不改顺序，多次迭代处理连锁碰撞。
+ *
+ * 调用方在返回 moved=true 时必须丢弃 ELK 正交路由（节点被移动后旧路由点失效）。
+ */
+export function separateNodesByGap(
+  nodes: Node[],
+  sizeOf: (n: Node) => Size,
+  minGap: number = MIN_NODE_GAP,
+  maxIterations = 120,
+): { nodes: Node[]; moved: boolean } {
+  const rects = nodes.map((n) => {
+    const size = sizeOf(n)
+    return { x: n.position.x, y: n.position.y, width: size.width, height: size.height }
+  })
+  if (!relaxRects(rects, minGap, maxIterations)) return { nodes, moved: false }
+  return {
+    nodes: nodes.map((n, i) => ({
+      ...n,
+      position: { x: Math.round(rects[i].x), y: Math.round(rects[i].y) },
+    })),
+    moved: true,
+  }
+}
+
+interface RectLike {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/**
+ * 迭代式矩形分离（节点级与块级共用）：原地修改 rects，返回是否发生移动。
+ * 分离判据 = 「至少一个轴向间隙 ≥ minGap」——卡片可以斜对角错位相邻，
+ * 只要不视觉压叠即可，避免为了对齐而把整图摊大。
+ */
+function relaxRects(rects: RectLike[], minGap: number, maxIterations = 120): boolean {
+  let moved = false
+  for (let iter = 0; iter < maxIterations; iter++) {
+    let maxNeed = 0
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i]
+        const b = rects[j]
+        // 负值=该轴重叠，正值=该轴间隙
+        const xGap = Math.max(a.x, b.x) - Math.min(a.x + a.width, b.x + b.width)
+        const yGap = Math.max(a.y, b.y) - Math.min(a.y + a.height, b.y + b.height)
+        if (xGap >= minGap || yGap >= minGap) continue
+        const needX = minGap - xGap
+        const needY = minGap - yGap
+        // 收敛判据：最大待推开量 < 0.5px 时不再迭代（避免亚像素抖动）
+        maxNeed = Math.max(maxNeed, Math.min(needX, needY))
+        if (needX <= needY) {
+          const dir = a.x + a.width / 2 <= b.x + b.width / 2 ? 1 : -1
+          a.x -= (dir * needX) / 2
+          b.x += (dir * needX) / 2
+        } else {
+          const dir = a.y + a.height / 2 <= b.y + b.height / 2 ? 1 : -1
+          a.y -= (dir * needY) / 2
+          b.y += (dir * needY) / 2
+        }
+        moved = true
+      }
+    }
+    if (maxNeed < 0.5) break
+  }
+  return moved
+}
+
+/**
+ * 分组块级分离：节点级校正会把块撑大（每条通道 +12px，长链累加），
+ * 块间若不再留出 COMPACT_LAYOUT_BLOCK_GAP，GroupFrames 画出的分组框就会相撞。
+ * 块作为整体平移（块内布局不变）。
+ */
+function separateGroupBlocks(
+  nodes: Node[],
+  blocks: string[][],
+  sizeOf: (n: Node) => Size,
+  blockGap: number,
+): Node[] {
+  const byId = new Map(nodes.map((n) => [n.id, n]))
+  const members = blocks.map((ids) => ids.filter((id) => byId.has(id))).filter((ids) => ids.length > 0)
+  if (members.length < 2) return nodes
+
+  const origins: { x: number; y: number }[] = []
+  const rects: RectLike[] = members.map((ids) => {
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    for (const id of ids) {
+      const n = byId.get(id)!
+      const size = sizeOf(n)
+      minX = Math.min(minX, n.position.x)
+      minY = Math.min(minY, n.position.y)
+      maxX = Math.max(maxX, n.position.x + size.width)
+      maxY = Math.max(maxY, n.position.y + size.height)
+    }
+    origins.push({ x: minX, y: minY })
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY }
+  })
+  if (!relaxRects(rects, blockGap)) return nodes
+
+  const shiftById = new Map<string, { dx: number; dy: number }>()
+  members.forEach((ids, i) => {
+    const dx = Math.round(rects[i].x - origins[i].x)
+    const dy = Math.round(rects[i].y - origins[i].y)
+    if (dx === 0 && dy === 0) return
+    for (const id of ids) shiftById.set(id, { dx, dy })
+  })
+  if (shiftById.size === 0) return nodes
+  return nodes.map((n) => {
+    const shift = shiftById.get(n.id)
+    return shift ? { ...n, position: { x: n.position.x + shift.dx, y: n.position.y + shift.dy } } : n
+  })
+}
+
+/**
+ * 紧凑化/降级路径的最小间距校正入口：先节点级分离，再把分组块拉开。
+ * 两条路径的折行间距都必须不小于 MIN_NODE_GAP，过小会在出口被最小间距校正
+ * 再次推开（预算与最终尺寸不一致），必须经过这里才能上画布。
+ */
+function applyLayoutMinGap(nodes: Node[], blocks: string[][], sizeOf: (n: Node) => Size): Node[] {
+  const { nodes: separated, moved } = separateNodesByGap(nodes, sizeOf)
+  if (!moved) return nodes
+  return separateGroupBlocks(separated, blocks, sizeOf, COMPACT_LAYOUT_BLOCK_GAP)
+}
 
 /**
  * 在给定视口 + zoom 下限下能完整容纳的内容尺寸（取景边距口径与
@@ -594,7 +745,8 @@ function foldBlock(
   const lr = direction === 'LR'
   const mainOf = (s: Size) => (lr ? s.width : s.height)
   const crossOf = (s: Size) => (lr ? s.height : s.width)
-  const gap = DEGRADED_NODE_SEP
+  // 块内折行间距同步用最小间距地板（与布局出口校正一致，避免二次推开）
+  const gap = MIN_NODE_GAP
 
   // 1) 按主轴坐标聚类成「车道」= ELK 的层（同层节点主轴坐标一致，8px 容差防抖）
   const lanes = new Map<number, string[]>()
@@ -1044,6 +1196,15 @@ async function layoutWithElk(
     }
   })
 
+  // 紧凑化后的块内折行间距虽已取 MIN_NODE_GAP，但历史快照/自定义尺寸仍可能
+  // 出现贴死的卡片：出口做最小间距校正（节点级 + 分组块级）兜底。
+  // 出口做最小间距校正（节点级 + 分组块级）。不紧凑时 ELK 原生间距（28/64）已足够。
+  const restIds = flowNodes.filter((n) => !claimed.has(n.id)).map((n) => n.id)
+  const layoutBlocks = [...validGroups.map((g) => g.nodeIds), ...(restIds.length > 0 ? [restIds] : [])]
+  const finalNodes = compacted
+    ? applyLayoutMinGap(layoutedNodes, layoutBlocks, effectiveNodeSize)
+    : layoutedNodes
+
   const layoutedEdges = edges.map((edge) => {
     const data = { ...(edge.data ?? {}) } as Record<string, unknown>
     delete data.routePoints
@@ -1060,5 +1221,5 @@ async function layoutWithElk(
     return { ...edge, data }
   })
 
-  return { nodes: layoutedNodes, edges: layoutedEdges }
+  return { nodes: finalNodes, edges: layoutedEdges }
 }
