@@ -20,7 +20,8 @@ import { useWorkflowStore } from '@/stores/workflowStore'
 import { useExecutionStore } from '@/stores/executionStore'
 import { syncCanvasStatusesFromExecutionNodes, selectExecutionAndSync } from './executionSelection'
 import { useIsMobile } from '@/hooks/useMediaQuery'
-import { parseWorkflowGraph, parseNodeRefs, parseNodeNames, parseNodeParams, parseParamSources, type ParsedGroup } from '@/utils/mermaidParser'
+import { parseWorkflowGraph, parseParamSources, type ParsedGroup } from '@/utils/mermaidParser'
+import yaml from 'js-yaml'
 import GroupFrames from './GroupFrames'
 import { updateWorkflow, getWorkflow, getWorkflowExecutors, getExecutions, getExecution, getExecutionMedia } from '@/services/workflowService'
 import { resolveNodes } from '@/services/nodeService'
@@ -84,6 +85,138 @@ function isEdgeTraversed(
 ): boolean {
   if (statuses[source] === 'success' && statuses[target] === 'success') return true
   return completedAt[source] !== undefined && completedAt[target] !== undefined
+}
+
+// ── YAML → 画布视图（一次解析，多处复用）──────────────────────────────────────
+// 此前同一份 YAML 会被 parseNodeRefs / parseNodeNames / parseNodeParams /
+// parseParamSources（内部又调 parseNodeNames）+ parseWorkflowGraph 各自 yaml.load 一遍，
+// 「改一个节点参数」就是 6~7 次全量解析。这里一次解析出画布需要的全部派生信息，
+// 并顺带算出「图结构签名」——参数写回时签名不变，从而跳过解析与布局。
+// 参数来源（paramSources）仍复用 mermaidParser 的实现（需要模板解析，且只在 YAML 变化时算一次）。
+
+interface CanvasDocView {
+  /** 本次解析的 YAML 原文（供 parseWorkflowGraph 复用，避免二次 load） */
+  yamlConfig: string
+  graphType: 'stateDiagram' | 'flowchart' | 'unknown'
+  nodeRefs: Record<string, string>
+  nodeNames: Record<string, string>
+  nodeParams: Record<string, Record<string, string>>
+  /**
+   * 图结构签名：**只有它变化才需要重跑 mermaid 解析 + ELK 布局**。
+   * 组成（节点参数值刻意排除在外，参数写回走轻量 data 补丁）：
+   *  1. 图类型 + Graph 段内容（逐行去尾部空白、丢空行）—— 覆盖节点/边/边标签/
+   *     起止标记/subgraph 分组的全部变化；
+   *  2. Nodes 键集合 + 每节点的 nodeRef / name / executor —— 决定节点包 ui、图标、
+   *     标题与执行器徽章（新增/删除/改名/换包都属结构变化）；
+   *  3. 顶层 Executors 段 —— 执行器徽章的实例信息（type/host/image）。
+   * 条目排序 + \u0000 分隔：同一结构不同书写顺序得到同一签名。
+   */
+  structKey: string
+}
+
+function detectGraphType(graphText: string): CanvasDocView['graphType'] {
+  const firstLine = graphText.trim().split('\n', 1)[0]?.trim() ?? ''
+  if (/^(flowchart|graph)(\s|$)/.test(firstLine)) return 'flowchart'
+  if (/^state(Diagram|Diagram-v2)?(\s|$)/.test(firstLine)) return 'stateDiagram'
+  return 'unknown'
+}
+
+// 逐行去尾部空白并丢弃空行：yaml.dump 重写导致的排版差异不该触发重排
+function normalizeGraphText(graphText: string): string {
+  return graphText
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/, ''))
+    .filter((line) => line.trim() !== '')
+    .join('\n')
+}
+
+function stringifyUnknown(value: unknown): string {
+  if (value === undefined || value === null) return ''
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+/** 解析 YAML 得到画布视图；YAML 不是对象时返回 null（交由 parseWorkflowGraph 报错） */
+function parseCanvasDoc(yamlConfig: string): CanvasDocView | null {
+  let doc: Record<string, unknown> | undefined
+  try {
+    doc = yaml.load(yamlConfig) as Record<string, unknown> | undefined
+  } catch {
+    return null
+  }
+  if (!doc || typeof doc !== 'object') return null
+
+  const graphText = typeof (doc.Graph ?? doc.graph) === 'string' ? ((doc.Graph ?? doc.graph) as string) : ''
+  const graphType = detectGraphType(graphText)
+  const nodeRefs: Record<string, string> = {}
+  const nodeNames: Record<string, string> = {}
+  const nodeParams: Record<string, Record<string, string>> = {}
+  const nodeSigs: string[] = []
+
+  const nodes = (doc.Nodes || doc.nodes) as Record<string, unknown> | undefined
+  if (nodes && typeof nodes === 'object') {
+    for (const [id, def] of Object.entries(nodes)) {
+      if (!def || typeof def !== 'object') continue
+      const nodeDef = def as Record<string, unknown>
+      const config = (nodeDef.config as Record<string, unknown> | undefined) ?? {}
+      const ref = config.nodeRef ?? nodeDef.nodeRef
+      if (typeof ref === 'string' && ref) nodeRefs[id] = ref
+      const name = nodeDef.name
+      if (typeof name === 'string' && name) nodeNames[id] = name
+      const raw = config.params
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const params: Record<string, string> = {}
+        for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+          // 与 mermaidParser.parseNodeParams 同语义：标量统一转 string
+          params[k] = typeof v === 'string' ? v : String(v)
+        }
+        if (Object.keys(params).length > 0) nodeParams[id] = params
+      }
+      const executor = config.executor ?? nodeDef.executor
+      nodeSigs.push(
+        [id, typeof ref === 'string' ? ref : '', typeof name === 'string' ? name : '', stringifyUnknown(executor)].join(
+          '\u0001',
+        ),
+      )
+    }
+  }
+
+  const structKey = [
+    graphType,
+    normalizeGraphText(graphText),
+    nodeSigs.sort().join('\n'),
+    stringifyUnknown(doc.Executors ?? doc.executors),
+  ].join('\u0000')
+
+  return { yamlConfig, graphType, nodeRefs, nodeNames, nodeParams, structKey }
+}
+
+// nodeRef 集合签名：resolve 节点定义的 effect 依赖它（图边变化不必重取定义）
+function nodeRefsKey(nodeRefs: Record<string, string>): string {
+  return [...new Set(Object.values(nodeRefs))].sort().join('|')
+}
+
+// 节点定义回包是否与本地一致（一致则保持原对象，切断「resolve → 再解析」那一轮）
+function sameNodeDefs(
+  prev: Record<string, NodeDefinition | null>,
+  next: Record<string, NodeDefinition | null>,
+): boolean {
+  const prevKeys = Object.keys(prev)
+  const nextKeys = Object.keys(next)
+  if (prevKeys.length !== nextKeys.length) return false
+  for (const key of nextKeys) {
+    const a = prev[key]
+    const b = next[key]
+    if (a === b) continue
+    if (!a || !b) return false
+    // ui/icon 等派生字段跟随节点包更新（updatedAt）变化，比较这三项即可
+    if (a.id !== b.id || a.name !== b.name || a.updatedAt !== b.updatedAt) return false
+  }
+  return true
 }
 
 // 注入节点 data 的执行器徽章字段（图重建与增量到达都走这里，保持一致）
@@ -159,10 +292,13 @@ function WorkflowCanvasInner({
   const executorInfoRef = useRef<ExecutorResolutionResult | null>(null)
   const selectedExecutionId = useExecutionStore((s) => s.selectedExecutionId)
   const runningExecutionId = useExecutionStore((s) => s.runningExecutionId)
+  const runningWorkflowId = useExecutionStore((s) => s.runningWorkflowId)
   const selectedExecutionYaml = useExecutionStore((s) => s.selectedExecutionYaml)
-  // 顶部栏展示的执行 ID：仅随选中（回放）的执行出现——未选中任何执行时
-  // 界面零痕迹，即使本端发起的运行仍在后台进行（运行按钮转圈已足够提示）
-  const liveExecutionId = selectedExecutionId
+  // 后台运行指示：本端有运行中的执行、但当前未选中任何执行（编辑态）。
+  // 只在它属于当前流水线时展示，避免点进去把画布拽到别的流水线（ux A-2）
+  const showBackgroundRun =
+    !!runningExecutionId &&
+    (!runningWorkflowId || !currentWorkflow || String(runningWorkflowId) === String(currentWorkflow.id))
 
   // 编辑态补充：拉最近一次成功执行的节点输出（metadata 扁平点键还原），
   // 经 data.lastOutputs 下发给 GlowNode，widget 的 paramSources.runtimeValue
@@ -224,6 +360,28 @@ function WorkflowCanvasInner({
 
   // 仅编辑态（数据源为流水线模板）允许组件写回参数；回放态快照只读
   const paramsEditable = !!currentWorkflow && sourceYaml === currentWorkflow.yamlConfig
+
+  // 一次 yaml.load 解析出画布需要的全部派生信息（节点 ref/名称/参数 + 图结构签名）：
+  // 参数写回只改变量值，structKey 不变 → 不跑 mermaid 解析/ELK 布局（perf P-1/P-2）
+  const canvasDoc = useMemo(() => (sourceYaml ? parseCanvasDoc(sourceYaml) : null), [sourceYaml])
+  // 结构签名：YAML 无法解析时回退用原文做 key，让解析 effect 仍能报错（不静默吞掉）
+  const structKey = canvasDoc ? canvasDoc.structKey : sourceYaml ? `raw:${sourceYaml}` : ''
+  // 解析 effect 是异步的（mermaid 动态加载）：期间参数/数据源可能又变，统一读 ref 最新值
+  const canvasDocRef = useRef<CanvasDocView | null>(canvasDoc)
+  canvasDocRef.current = canvasDoc
+  const sourceYamlRef = useRef(sourceYaml)
+  sourceYamlRef.current = sourceYaml
+
+  // 参数绑定来源（Param / 上游节点 / 字面值）：仅在 YAML 变化时算一次，参数补丁与解析共用
+  const paramSourcesView = useMemo(
+    () => (sourceYaml ? parseParamSources(sourceYaml) : {}),
+    [sourceYaml],
+  )
+  const paramSourcesRef = useRef(paramSourcesView)
+  paramSourcesRef.current = paramSourcesView
+
+  // nodeRef 集合签名：节点定义只随它（或节点包变更）重取，参数写回不再发 HTTP
+  const nodeRefKey = useMemo(() => nodeRefsKey(canvasDoc?.nodeRefs ?? {}), [canvasDoc])
 
   // 组件 onParamsChange → 写回内存 yamlConfig（workflowStore.updateNodeParams）
   // → 防抖持久化到后端（滑杆类控件会连续触发，合并为一次 PUT）
@@ -301,16 +459,13 @@ function WorkflowCanvasInner({
   }, [nodes, edges])
 
   // 按 YAML 中的 nodeRef 集合批量 resolve 节点包定义（含 ui 配置）；
-  // sourceYaml 变化（切换流水线/快照、参数写回）或节点包变更 SSE 时重取，
-  // 保证重新导入（ui 尺寸/bundle 更新、版本升降）后能拿到最新定义
+  // nodeRef 集合变化（切换流水线/快照、增删节点、换节点包）或节点包变更 SSE 时重取，
+  // 保证重新导入（ui 尺寸/bundle 更新、版本升降）后能拿到最新定义。
+  // 依赖是 ref 集合签名而不是整串 YAML：参数写回不再触发一次 HTTP
   useEffect(() => {
-    if (!sourceYaml) {
-      setResolvedNodeDefs({})
-      return
-    }
-    const refs = [...new Set(Object.values(parseNodeRefs(sourceYaml)))]
+    const refs = nodeRefKey ? nodeRefKey.split('|') : []
     if (refs.length === 0) {
-      setResolvedNodeDefs({})
+      setResolvedNodeDefs((prev) => (Object.keys(prev).length === 0 ? prev : {}))
       return
     }
     let cancelled = false
@@ -322,30 +477,34 @@ function WorkflowCanvasInner({
           // 后端返回的 id 是 number，前端类型是 string
           mapped[ref] = def ? { ...def, id: String(def.id) } : null
         }
-        setResolvedNodeDefs(mapped)
+        // 回包内容与本地一致时保持原对象：新对象会重跑解析 effect，
+        // 那一轮解析只拿到同样的定义，白白再跑一次 mermaid + ELK
+        setResolvedNodeDefs((prev) => (sameNodeDefs(prev, mapped) ? prev : mapped))
       })
       .catch(() => {})
     return () => {
       cancelled = true
     }
-  }, [sourceYaml, nodeDefsTick])
+  }, [nodeRefKey, nodeDefsTick])
 
-  // 解析 YAML Graph 并渲染工作流
+  // 解析 YAML Graph 并渲染工作流。
+  // 依赖是**图结构签名**（见 CanvasDocView.structKey）而不是整串 YAML：
+  // 节点参数写回只改变量值，签名不变 → 不解析、不重排，手工拖好的位置得以保留；
+  // 增删节点/改边/改分组/换节点包仍走完整重解析 + 布局（后文实测重排语义不变）
   useEffect(() => {
-    if (!sourceYaml) {
+    const view = canvasDocRef.current
+    const yamlConfig = view?.yamlConfig ?? sourceYamlRef.current ?? ''
+    if (!yamlConfig) {
       setNodes([])
       setEdges([])
+      setGraphGroups([])
       return
     }
 
-    // 节点实例 ID → 节点包名 → 节点包定义（含 ui 配置）
-    const nodeRefs = parseNodeRefs(sourceYaml)
+    // 节点实例 ID → 节点包名、显示名（一次 yaml.load 的派生结果）
+    const nodeRefs = view?.nodeRefs ?? {}
     // 节点实例 ID → 显示名（YAML Nodes.<id>.name），画布节点名称优先用它展示
-    const nodeNames = parseNodeNames(sourceYaml)
-    // 节点实例 ID → 当前参数绑定（config.params），下发给节点自定义 UI 组件
-    const nodeParams = parseNodeParams(sourceYaml)
-    // 节点实例 ID → 参数绑定来源（流水线参数/上游节点/字面值），供 UI 组件渲染来源标注
-    const paramSources = parseParamSources(sourceYaml)
+    const nodeNames = view?.nodeNames ?? {}
     // 节点实例 ID → 节点包定义（含 ui 配置）：按批量 resolve 结果直接索引，
     // 后端语义：name@version 精确匹配；裸名解析到最新版本；
     // 锁定版本已删除时回退同名最新版本。未命中的 ref 为 null
@@ -361,7 +520,7 @@ function WorkflowCanvasInner({
     // 新增节点逐个入场的延迟定时器，effect 清理时一并取消
     const staggerTimers: ReturnType<typeof setTimeout>[] = []
 
-    parseWorkflowGraph(sourceYaml)
+    parseWorkflowGraph(yamlConfig)
       .then(async ({ nodes: parsedNodes, edges: parsedEdges, groups: parsedGroups }) => {
         setGraphGroups(parsedGroups ?? [])
         // 本次重建的位置全部来自估算尺寸（rawNodes 是全新对象，没有 measured，
@@ -383,6 +542,10 @@ function WorkflowCanvasInner({
         // 解析完成时刻的最新值：执行器归属与"输出可能不完整"标记
         const curExecutorInfo = executorInfoRef.current
         const curIncomplete = incompleteRef.current
+        // 参数同样取解析完成时刻的最新值：mermaid 解析期间用户可能又改了参数
+        // （参数写回不改结构签名，不会取消本次解析，但会更新这两个 ref）
+        const curNodeParams = canvasDocRef.current?.nodeParams ?? {}
+        const curParamSources = paramSourcesRef.current
 
         const rawNodes: Node[] = parsedNodes.map((n) => {
           const nodeDef = n.id === '__start__' || n.id === '__end__' ? undefined : matchNodeDef(n.id)
@@ -403,8 +566,8 @@ function WorkflowCanvasInner({
               nodeDbId: nodeDef?.id,
               nodeUpdatedAt: nodeDef?.updatedAt ? String(nodeDef.updatedAt) : undefined,
               ui: nodeDef?.ui,
-              params: nodeParams[n.id],
-              paramSources: paramSources[n.id],
+              params: curNodeParams[n.id],
+              paramSources: curParamSources[n.id],
               ...executorFieldsFor(n.id, curExecutorInfo, curIncomplete),
               // 非编辑（预览）模式：节点不可选中、内嵌 UI 不可交互
               interactive: modeRef.current === 'edit',
@@ -568,7 +731,26 @@ function WorkflowCanvasInner({
       staggeringRef.current = false
       staggerTimers.forEach(clearTimeout)
     }
-  }, [sourceYaml, direction, resolvedNodeDefs, paramsEditable, handleNodeParamsChange, setNodes, setEdges])
+  }, [structKey, direction, resolvedNodeDefs, paramsEditable, handleNodeParamsChange, setNodes, setEdges])
+
+  // 参数写回（图结构不变）：只把新的 params / paramSources 合并进已有节点的 data，
+  // 不重建节点、不动 position、不跑 ELK——手工拖好的布局不再被参数编辑冲掉，
+  // 也不再为了一个参数变化重跑 mermaid 解析（perf P-1 / ux E-3）
+  useEffect(() => {
+    const nodeParams = canvasDoc?.nodeParams
+    setNodes((nds) => {
+      let changed = false
+      const next = nds.map((node) => {
+        const params = nodeParams?.[node.id]
+        const paramSources = paramSourcesView[node.id]
+        // 引用未变直接跳过：一次参数提交只影响被改的那个节点
+        if (node.data.params === params && node.data.paramSources === paramSources) return node
+        changed = true
+        return { ...node, data: { ...node.data, params, paramSources } }
+      })
+      return changed ? next : nds
+    })
+  }, [canvasDoc, paramSourcesView, setNodes])
 
   // 模式切换时只同步节点的 interactive 标记（不重跑图解析/布局，保留手动位置）
   useEffect(() => {
@@ -735,11 +917,13 @@ function WorkflowCanvasInner({
 
   // 执行器归属查询：编辑态按当前定义解析（与运行链路同一事实源），
   // 回放态带 executionId 用执行快照解析（不随后续修改漂移）。
-  // 失败只影响徽章显示，不阻塞画布
+  // 失败只影响徽章显示，不阻塞画布。
+  // 依赖图结构签名（含 nodeRef / executor / Executors 段）而非整串 YAML：
+  // 参数写回、回声重写字符串都不再发这次 HTTP
   const replayMode = !!(selectedExecutionId && selectedExecutionYaml)
   useEffect(() => {
     const wfId = currentWorkflow?.id
-    if (!wfId || !sourceYaml) {
+    if (!wfId || !structKey) {
       executorInfoRef.current = null
       setExecutorInfo(null)
       return
@@ -760,7 +944,7 @@ function WorkflowCanvasInner({
     return () => {
       cancelled = true
     }
-  }, [currentWorkflow?.id, sourceYaml, replayMode, selectedExecutionId, nodeDefsTick])
+  }, [currentWorkflow?.id, structKey, replayMode, selectedExecutionId, nodeDefsTick])
 
   // 「输出可能不完整」标记：flowx 在执行器流被截断 / 声明 extract 却零提取时写入
   // <node>.__stream_truncated / <node>.__extract_missing，随 node_complete 事件合并进
@@ -790,16 +974,27 @@ function WorkflowCanvasInner({
   incompleteRef.current = incompleteByNode
 
   // 增量注入徽章与提示（执行器查询/metadata 晚于图解析到达时生效），
-  // 只改 data 保持 position 不变，避免丢失手动布局
+  // 只改 data 保持 position 不变，避免丢失手动布局。
+  // 回包是全新对象，必须按内容比较：否则每次查询都会把所有节点的 data 换代，
+  // GlowNode 全量重渲染
   useEffect(() => {
-    setNodes((prev) =>
-      prev.map((n) => {
-        const next = executorFieldsFor(n.id, executorInfo, incompleteByNode)
+    setNodes((prev) => {
+      let changed = false
+      const next = prev.map((n) => {
+        const badge = executorFieldsFor(n.id, executorInfo, incompleteByNode)
         const cur = n.data as Record<string, unknown>
-        if (cur.executor === next.executor && cur.outputIncomplete === next.outputIncomplete) return n
-        return { ...n, data: { ...cur, ...next } }
+        if (
+          stringifyUnknown(cur.executor) === stringifyUnknown(badge.executor) &&
+          stringifyUnknown(cur.executorInstance) === stringifyUnknown(badge.executorInstance) &&
+          cur.outputIncomplete === badge.outputIncomplete
+        ) {
+          return n
+        }
+        changed = true
+        return { ...n, data: { ...cur, ...badge } }
       })
-    )
+      return changed ? next : prev
+    })
   }, [executorInfo, incompleteByNode, setNodes])
 
   // 将执行实例 metadata 中的节点输出（扁平点键：GetWeather.city）按节点分发到 nodeRuntimeData，
@@ -888,6 +1083,10 @@ function WorkflowCanvasInner({
     const resp = await getWorkflow(String(wf.id))
     const latest = useWorkflowStore.getState().currentWorkflow
     if (!resp.data || !latest || String(resp.data.id) !== String(latest.id)) return
+    // 回声短路：revision 一致 = 确实没变（内容哈希）；老服务端不下发 revision 时比较 yamlConfig。
+    // ⚠️ 不能改成「只看 yamlConfig 是否相同」：本端参数写回的 PUT 会让 revision 变，
+    // 而 revision 是下一次 PUT 的乐观锁基线（baseRevision 取本地这份），跳过回写会让
+    // 后续写回全部 409。画布侧重排已经由结构签名短路，这里保留原语义。
     const unchanged = resp.data.revision
       ? resp.data.revision === latest.revision
       : resp.data.yamlConfig === latest.yamlConfig
@@ -1245,6 +1444,9 @@ function WorkflowCanvasInner({
         nodesDraggable={mode === 'edit'}
         nodesConnectable={false}
         elementsSelectable={mode === 'edit'}
+        // 编辑态禁用退格删除：结构编辑属 YAML 的职责，画布上误按 Backspace
+        // 删掉节点/边会造成「画布与 YAML 漂移」（删了没落库、再解析又复活，ux E-5）
+        deleteKeyCode={null}
         panOnScroll={true}
         panOnDrag={true}
         selectionOnDrag={false}
@@ -1324,7 +1526,7 @@ function WorkflowCanvasInner({
               #{currentWorkflow.id}
             </span>
           )}
-          {liveExecutionId && (
+          {selectedExecutionId && (
             <button
               onClick={onShowHistory}
               className="flex-shrink-0 text-xs px-1.5 py-0.5 rounded font-mono
@@ -1332,7 +1534,23 @@ function WorkflowCanvasInner({
                          hover:bg-indigo-400/20 transition-colors cursor-pointer"
               title={t('canvas.history')}
             >
-              {t('canvas.currentExecution')} #{liveExecutionId}
+              {t('canvas.currentExecution')} #{selectedExecutionId}
+            </button>
+          )}
+          {/* 未选中任何执行（编辑态）但本端仍有运行中的执行：常驻「执行中 #id」胶囊，
+              点击回到该执行——退出回放态后仍能看到/停下后台任务（ux A-2）。
+              跨流水线的运行不在这里出现，避免点进去把本画布拽到别的流水线 */}
+          {!selectedExecutionId && showBackgroundRun && (
+            <button
+              onClick={() => {
+                void selectExecutionAndSync(runningExecutionId!)
+              }}
+              className="flex-shrink-0 text-xs px-1.5 py-0.5 rounded font-mono
+                         bg-cyan-400/10 text-cyan-300 border border-cyan-400/20
+                         hover:bg-cyan-400/20 transition-colors cursor-pointer animate-pulse"
+              title={t('canvas.selectExecution')}
+            >
+              {t('canvas.executing')} #{runningExecutionId}
             </button>
           )}
         </div>

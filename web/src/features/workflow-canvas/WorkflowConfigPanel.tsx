@@ -6,7 +6,7 @@ import yaml from 'js-yaml'
 import { useTranslation } from 'react-i18next'
 import GlassPanel from '@/components/GlassPanel'
 import YamlViewer from '@/components/YamlViewer'
-import { useWorkflowStore } from '@/stores/workflowStore'
+import { useWorkflowStore, setParamPanelFlush } from '@/stores/workflowStore'
 import { useExecutionStore } from '@/stores/executionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { toast } from '@/stores/toastStore'
@@ -93,6 +93,15 @@ export default function WorkflowConfigPanel({ view }: WorkflowConfigPanelProps) 
   )
   const dirtyRef = useRef(dirty)
   dirtyRef.current = dirty
+  // 最新 handleSave 的引用：flush 句柄只能用函数身份挂在 dirty 上，避免闭包陈旧
+  const saveRef = useRef(handleSave)
+  saveRef.current = handleSave
+  useEffect(() => {
+    const handle = dirty ? () => saveRef.current() : null
+    // 注册到 store：页面 handleRun 在发起运行前 await flushParamPanelEdits()（ux I-3）
+    setParamPanelFlush(handle)
+    return () => setParamPanelFlush(null)
+  }, [dirty])
   useEffect(() => {
     if (!autoSave || view !== 'params' || !dirty) return
     const timer = setTimeout(() => {

@@ -22,6 +22,8 @@ export default function ExecutionContextBar({
   const { t } = useTranslation()
   const executions = useExecutionStore((s) => s.executions)
   const selectedExecutionId = useExecutionStore((s) => s.selectedExecutionId)
+  const runningExecutionId = useExecutionStore((s) => s.runningExecutionId)
+  const runningWorkflowId = useExecutionStore((s) => s.runningWorkflowId)
   const selectedExecution = useExecutionStore((s) => s.selectedExecution)
   const loadingHistory = useExecutionStore((s) => s.loadingHistory)
   const loadingSelected = useExecutionStore((s) => s.loadingSelected)
@@ -47,6 +49,15 @@ export default function ExecutionContextBar({
   const handleExit = async () => {
     await selectExecutionAndSync(null)
   }
+
+  // 本端仍有运行中的执行、但当前已退出回放态（未选中）：常驻「执行中 #id」胶囊，
+  // 一点回到该执行——否则退出回放态后界面上没有任何运行中的标识，也找不到入口
+  // 停下还在烧卡的任务（ux A-2）
+  const backgroundRunId =
+    runningExecutionId && runningExecutionId !== selectedExecutionId &&
+    (!runningWorkflowId || !workflowId || String(runningWorkflowId) === String(workflowId))
+      ? runningExecutionId
+      : null
 
   // 下拉滚动到底时懒加载下一页执行历史（store 内部有并发与越页保护）
   const handleListScroll = (e: React.UIEvent<HTMLDivElement>) => {
@@ -111,6 +122,20 @@ export default function ExecutionContextBar({
             title={t('canvas.exitPlayback')}
           >
             <X size={13} />
+          </button>
+        )}
+
+        {/* 后台运行中：本端有运行中的执行但已退出回放态，这里常驻一键回到它的入口 */}
+        {backgroundRunId && (
+          <button
+            onClick={() => handleSelect(backgroundRunId)}
+            className="flex items-center gap-1 flex-shrink-0 text-[11px] font-mono px-1.5 py-0.5
+                       rounded border border-cyan-400/20 bg-cyan-400/10 text-cyan-300
+                       hover:bg-cyan-400/20 transition-colors"
+            title={t('canvas.selectExecution')}
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
+            {t('canvas.executing')} #{backgroundRunId}
           </button>
         )}
       </div>

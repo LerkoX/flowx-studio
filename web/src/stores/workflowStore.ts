@@ -37,6 +37,25 @@ interface WorkflowState {
   resetNodeRuntimeData: () => void
 }
 
+// YAML 写回统一选项：lineWidth:-1 不折行（默认 80 列会折行，diff 抖动）、
+// noRefs:true 不生成锚点（&a/*a 让人看不懂），与 WorkflowConfigPanel 的保存口径一致
+const YAML_DUMP_OPTIONS: yaml.DumpOptions = { lineWidth: -1, noRefs: true }
+
+// Param 面板未保存编辑的「运行前冲刷」句柄（模块级，与节点参数的 pendingParamsFlush 同款）。
+// 面板输入落在组件本地 state，只有「保存」/自动保存才写回 store+YAML；运行读的是 store 里的值，
+// 不冲刷就会「改了 seed 立刻点运行，跑的却是上一次的 seed」。面板在 dirty 时注册，页面运行前 await。
+let pendingParamPanelFlush: (() => Promise<void>) | null = null
+
+/** 注册/注销 Param 面板的未保存编辑冲刷器（null 表示无挂起编辑） */
+export function setParamPanelFlush(fn: (() => Promise<void>) | null): void {
+  pendingParamPanelFlush = fn
+}
+
+/** 冲刷 Param 面板未保存的编辑（无挂起编辑时立即返回） */
+export async function flushParamPanelEdits(): Promise<void> {
+  if (pendingParamPanelFlush) await pendingParamPanelFlush()
+}
+
 function parseParamValue(v: unknown): { value: unknown; description?: string } {
   if (v && typeof v === 'object' && !Array.isArray(v)) {
     const obj = v as Record<string, unknown>
@@ -157,7 +176,7 @@ export const useWorkflowStore = create<WorkflowState>((set) => ({
             } else {
               paramMap[key] = value
             }
-            const newYaml = yaml.dump(doc)
+            const newYaml = yaml.dump(doc, YAML_DUMP_OPTIONS)
             const updatedWorkflow = { ...workflow, yamlConfig: newYaml }
             return {
               params: updatedParams,
@@ -193,7 +212,7 @@ export const useWorkflowStore = create<WorkflowState>((set) => ({
           delete config.params
         }
         nodeDef.config = config
-        const newYaml = yaml.dump(doc)
+        const newYaml = yaml.dump(doc, YAML_DUMP_OPTIONS)
         const updatedWorkflow = { ...workflow, yamlConfig: newYaml }
         return {
           currentWorkflow: updatedWorkflow,

@@ -9,7 +9,7 @@ import ExecutionNodesPanel from '@/features/workflow-canvas/ExecutionNodesPanel'
 import { selectExecutionAndSync } from '@/features/workflow-canvas/executionSelection'
 import LogViewer from '@/components/LogViewer'
 import { useAppStore } from '@/stores/appStore'
-import { useWorkflowStore } from '@/stores/workflowStore'
+import { useWorkflowStore, flushParamPanelEdits } from '@/stores/workflowStore'
 import { useExecutionStore } from '@/stores/executionStore'
 import { runWorkflow, continueExecution, pauseExecution, resumeExecution, cancelExecution, getWorkflow } from '@/services/workflowService'
 import { parseNodeRefs } from '@/utils/mermaidParser'
@@ -37,6 +37,29 @@ const playbackTabs: { key: PlaybackTab; labelKey: string }[] = [
   { key: 'nodes', labelKey: 'canvas.tabNodes' },
 ]
 
+/**
+ * 运行控制（暂停/恢复/终止）的目标执行与状态。
+ *
+ * 目标优先取「本端运行中的执行」（runningExecutionId），而不是「选中的执行」：
+ * 点执行上下文条的 × 退出回放态后 selectedExecution 被清空，若仍看选中执行，
+ * 暂停/终止入口会整体消失，正在烧卡的任务就再也停不下来（ux A-2）。
+ * 选中就是该运行中执行时用真实状态（paused 时要显示「恢复」），否则以运行态为准。
+ */
+export function resolveRunControl(input: {
+  runningExecutionId: string | null
+  selectedExecutionId: string | null
+  selectedStatus?: string
+}): { id: string | null; status?: string } {
+  const { runningExecutionId, selectedExecutionId, selectedStatus } = input
+  if (runningExecutionId) {
+    return {
+      id: runningExecutionId,
+      status: runningExecutionId === selectedExecutionId ? selectedStatus ?? 'running' : 'running',
+    }
+  }
+  return { id: selectedExecutionId, status: selectedStatus }
+}
+
 export default function WorkflowCanvasPage() {
   const { t } = useTranslation()
   const [tab, setTab] = useState<TabType>('params')
@@ -45,7 +68,7 @@ export default function WorkflowCanvasPage() {
   const isMobile = useIsMobile()
   const currentWorkflow = useWorkflowStore((s) => s.currentWorkflow)
   const setCurrentWorkflow = useWorkflowStore((s) => s.setCurrentWorkflow)
-  const params = useWorkflowStore((s) => s.params)
+  // 不订阅 params：运行参数在 handleRun 里从 store 实时读（冲刷完 Param 面板才取）
   const runningExecutionId = useExecutionStore((s) => s.runningExecutionId)
   const selectedExecutionId = useExecutionStore((s) => s.selectedExecutionId)
   const selectedExecution = useExecutionStore((s) => s.selectedExecution)
@@ -166,6 +189,9 @@ export default function WorkflowCanvasPage() {
     try {
       // 节点 UI 参数写回有 800ms 防抖：防抖窗口内运行会读到 DB 旧参数，先冲刷
       await flushNodeParamsPersist()
+      // Param 面板的输入落在组件本地（只有「保存」/自动保存才写回 store+YAML）：
+      // 不冲刷就会「改了 seed 立刻点运行，跑的却是上一次的 seed」（ux I-3）
+      await flushParamPanelEdits()
       if (isPlayback) {
         // 回放态续跑：执行实例是独立个体，图以 DB 中的运行时快照为准——
         // 有快照时不带 YAML（纯增量重跑未执行节点）；
@@ -179,7 +205,9 @@ export default function WorkflowCanvasPage() {
         beginContinue(selectedExecutionId, currentWorkflow.id)
       } else {
         const runParams: Record<string, unknown> = {}
-        Object.values(params).forEach((p) => {
+        // 读 store 实时值而非渲染快照：上面刚冲刷完 Param 面板的未保存编辑，
+        // 闭包里的 params 还是冲刷之前的值
+        Object.values(useWorkflowStore.getState().params).forEach((p) => {
           runParams[p.key] = p.value
         })
         const resp = await runWorkflow(currentWorkflow.id, runParams)
@@ -204,15 +232,21 @@ export default function WorkflowCanvasPage() {
     }
   }
 
-  // 暂停/恢复：以选中执行的状态为准（running/paused），不依赖 isExecuting——
+  // 暂停/恢复：以「本端运行中的执行」为准（runningExecutionId），不依赖 isExecuting——
   // 浏览器刷新后 isExecuting 重置为 false，但 paused 执行仍需要恢复入口。
+  // 退出回放态后 selectedExecution 为空，若仍看选中执行，暂停/终止入口会整体消失
+  // （ux A-2：关不掉的长跑任务），因此目标与状态走 resolveRunControl。
   // 状态由 SSE（execution_paused/execution_resumed）回写 selectedExecution.status，
   // 暂停为层边界生效——点击后当前层节点跑完才挂起，按钮先行进入 pending 反馈
-  const liveExecutionId = selectedExecutionId ?? runningExecutionId
-  const selectedStatus = selectedExecution?.status
-  const isPaused = selectedStatus === 'paused'
-  const showPauseResume =
-    !!liveExecutionId && (selectedStatus === 'running' || selectedStatus === 'paused')
+  const runControl = resolveRunControl({
+    runningExecutionId,
+    selectedExecutionId,
+    selectedStatus: selectedExecution?.status,
+  })
+  const liveExecutionId = runControl.id
+  const liveStatus = runControl.status
+  const isPaused = liveStatus === 'paused'
+  const showPauseResume = !!liveExecutionId && (liveStatus === 'running' || liveStatus === 'paused')
   const handlePauseResume = async () => {
     if (!liveExecutionId || pausePending) return
     setPausePending(true)
@@ -249,7 +283,7 @@ export default function WorkflowCanvasPage() {
 
   // 终止：真终止运行中节点进程，执行置为 cancelled（可用续跑恢复）。
   // 状态由 SSE（execution_cancelled）回写，按钮先行进入 pending 反馈
-  const showCancel = !!liveExecutionId && (selectedStatus === 'running' || selectedStatus === 'paused')
+  const showCancel = showPauseResume
   const handleCancel = async () => {
     if (!liveExecutionId || cancelPending) return
     const ok = await confirm({
