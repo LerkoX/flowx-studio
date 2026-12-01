@@ -52,13 +52,13 @@ func doJSON(router *gin.Engine, method, target, body string) *httptest.ResponseR
 func TestWorkflowSnapshotAPI_Flow(t *testing.T) {
 	router, _, _ := newSnapshotRouter(t)
 
-	y1 := `{"name":"wf","yamlConfig":"Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: a\n","status":"draft"}`
+	y1 := `{"name":"wf","yamlConfig":"Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: a\n    steps:\n      - name: run\n        run: echo a\n","status":"draft"}`
 	w := doJSON(router, http.MethodPost, "/api/v1/workflows", y1)
 	if w.Code != http.StatusOK {
 		t.Fatalf("create = %d: %s", w.Code, w.Body.String())
 	}
 
-	y2 := `{"name":"wf","yamlConfig":"Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: b\n","status":"draft"}`
+	y2 := `{"name":"wf","yamlConfig":"Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: b\n    steps:\n      - name: run\n        run: echo a\n","status":"draft"}`
 	if w = doJSON(router, http.MethodPut, "/api/v1/workflows/1", y2); w.Code != http.StatusOK {
 		t.Fatalf("update = %d: %s", w.Code, w.Body.String())
 	}

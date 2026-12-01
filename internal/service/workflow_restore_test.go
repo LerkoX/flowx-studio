@@ -20,9 +20,9 @@ import (
 // workflow：Create/Update/Delete 事务内埋点 + RestoreWorkflowSnapshot append-only 语义；
 // execution：RestoreExecutionSnapshot 两步法（写回 + ResetFromNode）与状态闸门。
 
-const restoreYAMLv1 = "Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: a\n"
-const restoreYAMLv2 = "Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: b\n"
-const restoreYAMLv3 = "Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: c\n"
+const restoreYAMLv1 = "Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: a\n    steps:\n      - name: run\n        run: echo a\n"
+const restoreYAMLv2 = "Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: b\n    steps:\n      - name: run\n        run: echo a\n"
+const restoreYAMLv3 = "Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: c\n    steps:\n      - name: run\n        run: echo a\n"
 
 // seedRestoreWorkflow 建 service（快照已装配）+ 经公开 API 产生三个版本
 func seedRestoreWorkflow(t *testing.T) (*WorkflowService, *db.DB, int64) {

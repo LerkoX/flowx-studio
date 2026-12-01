@@ -27,7 +27,7 @@ func TestWorkflowUpdateOptimisticLock(t *testing.T) {
 
 	svc := &WorkflowService{db: database, validator: validator.NewWorkflowValidator(), eventBus: event.NewBus()}
 
-	const yamlV1 = "Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: a\n"
+	const yamlV1 = "Name: wf\nGraph: |\n  stateDiagram-v2\n    [*] --> A\nNodes:\n  A:\n    name: a\n    steps:\n      - name: run\n        run: echo a\n"
 	wf, err := svc.Create(&model.Workflow{Name: "wf", YAMLConfig: yamlV1, Status: "draft"})
 	if err != nil {
 		t.Fatalf("create: %v", err)

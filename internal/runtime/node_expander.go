@@ -252,10 +252,21 @@ func expandWorkflowConfig(configYAML string, lookup func(name string) (*model.No
 		if nodeCfg.Config != nil {
 			if v, ok := nodeCfg.Config["nodeRef"].(string); ok {
 				ref = v
+			} else if raw, exists := nodeCfg.Config["nodeRef"]; exists && raw != nil {
+				// 非 string 的 config.nodeRef 同样无法识别，静默跳过的后果与
+				// 顶层 nodeRef 相同（节点空跑却报 success），直接报错
+				return "", fmt.Errorf("node %q: config.nodeRef must be a string, got %T", nodeName, raw)
 			}
 		}
 		if ref == "" {
-			continue
+			// 内联节点 / 已物化节点（自带 steps）：保持原样跳过重展开。
+			// 除此之外的「无 nodeRef 且无 steps」节点展开后就是空壳 —— dag 对空
+			// steps 直接返回 success（不执行、无日志、无输出，102 节点 525ms
+			// 假成功事故），必须在此明确报错而非静默跳过。
+			if len(nodeCfg.Steps) > 0 {
+				continue
+			}
+			return "", missingNodeRefError(configYAML, nodeName)
 		}
 		// 引用格式前置校验（name 或 name@version），格式错误直接报清晰错误
 		if _, _, err := model.ParseNodeRef(ref); err != nil {
@@ -318,6 +329,27 @@ func expandWorkflowConfig(configYAML string, lookup func(name string) (*model.No
 	}
 
 	return string(out), nil
+}
+
+// missingNodeRefError 构造「节点缺 config.nodeRef」的明确错误。
+// core.NodeConfig 没有顶层 nodeRef 字段，顶层笔误会被 yaml 解码静默丢弃，
+// 因此这里重解析原始 YAML 检测顶层 nodeRef：命中时给出迁移指引
+// （不做自动纠正——静默改写用户 YAML 更糟，由用户按指引手工修复）。
+func missingNodeRefError(configYAML, nodeName string) error {
+	base := fmt.Sprintf("node %q: missing config.nodeRef（nodeRef 必须写在 config 下，而不是节点顶层）", nodeName)
+	var raw struct {
+		Nodes map[string]map[string]interface{} `yaml:"Nodes"`
+	}
+	if err := yaml.Unmarshal([]byte(configYAML), &raw); err == nil {
+		if node, ok := raw.Nodes[nodeName]; ok {
+			for k, v := range node {
+				if k != "config" && v != nil && strings.EqualFold(k, "nodeRef") {
+					return fmt.Errorf("%s：检测到顶层 %s: %v，请移动到 config 下（config:\n      nodeRef: %v）", base, k, v, v)
+				}
+			}
+		}
+	}
+	return fmt.Errorf("%s；节点必须提供 config.nodeRef（节点包引用）或内联 steps", base)
 }
 
 // synthesizedExecutorName 为「注册实例 + 节点镜像」合成**确定性**的条目名：
