@@ -85,6 +85,47 @@ export interface AutoLayoutOptions {
   groups?: ParsedGroup[]
   /** 覆盖节点尺寸（列表页缩略图用收缩态小尺寸，与画布实测展开尺寸不同） */
   nodeSizeOverride?: Size
+  /** ELK 布局的兜底超时（毫秒）：超时后降级为估算布局，避免画布永久卡在旧位置 */
+  timeoutMs?: number
+}
+
+/** 布局降级原因：timeout=ELK 超时未返回；layout-error=ELK 抛错/worker 崩溃 */
+export type LayoutDegradedReason = 'timeout' | 'layout-error'
+
+export interface AutoLayoutResult {
+  nodes: Node[]
+  edges: Edge[]
+  /** 出现时表示本次结果的坐标来自估算布局（不是 ELK），调用方可据此提示/跳过落地 */
+  degraded?: LayoutDegradedReason
+}
+
+// ELK 布局超时护栏：worker 挂起（或极大数据量）时 `elk.layout()` 可能永不 resolve，
+// 早期版本没有任何超时，画布会永久停在上一次的布局上（节点挤成一团且无任何提示）。
+// 5s 已远高于正常大图（200 节点）的布局耗时（几十~几百 ms）
+export const AUTO_LAYOUT_TIMEOUT_MS = 5000
+
+/** 布局超时错误（可识别类型：调用方/日志据此区分超时与真实布局错误） */
+export class LayoutTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`ELK layout timed out after ${timeoutMs}ms`)
+    this.name = 'LayoutTimeoutError'
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new LayoutTimeoutError(timeoutMs)), timeoutMs)
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (err) => {
+        clearTimeout(timer)
+        reject(err)
+      },
+    )
+  })
 }
 
 /**
@@ -100,6 +141,130 @@ export async function autoLayout(
   nodes: Node[],
   edges: Edge[],
   options: AutoLayoutOptions = {}
+): Promise<AutoLayoutResult> {
+  const timeoutMs = options.timeoutMs ?? AUTO_LAYOUT_TIMEOUT_MS
+  try {
+    return await layoutWithElk(nodes, edges, options, timeoutMs)
+  } catch (err) {
+    // 布局失败不能炸掉整张图：降级为估算布局（分层网格），由调用方决定是否提示。
+    // 早期版本把这条错误冒泡到「图解析」的 catch，用户看到的是「图语法错误」
+    //（P-3 的误报），且画布被整个清空——现在解析与布局是两条独立通路
+    const degraded: LayoutDegradedReason =
+      err instanceof LayoutTimeoutError || (err as Error | null)?.name === 'LayoutTimeoutError'
+        ? 'timeout'
+        : 'layout-error'
+    console.warn(`[autoLayout] falling back to estimated layout (${degraded}):`, err)
+    return { ...estimateLayout(nodes, edges, options), degraded }
+  }
+}
+
+/**
+ * 估算布局（降级路径）：按最长路径分层 + 层内顺序排布，不做交叉优化也不路由连线。
+ *
+ * 目标是「ELK 不可用时画布仍可见、可操作、可再重试」，而不是与 ELK 竞争质量：
+ * 节点按有向边分层（环上节点归入最后一层），层内按原始顺序纵向/横向排开。
+ */
+export function estimateLayout(
+  nodes: Node[],
+  edges: Edge[],
+  options: AutoLayoutOptions = {},
+): { nodes: Node[]; edges: Edge[] } {
+  const { direction = 'TB', nodeSizeOverride } = options
+  const sizeOf = (node: Node): Size => nodeSizeOverride ?? nodeSize(node)
+  const ids = new Set(nodes.map((n) => n.id))
+
+  const indegree = new Map<string, number>()
+  const success: Record<string, string[]> = {}
+  for (const n of nodes) {
+    indegree.set(n.id, 0)
+    success[n.id] = []
+  }
+  for (const e of edges) {
+    if (!ids.has(e.source) || !ids.has(e.target) || e.source === e.target) continue
+    success[e.source].push(e.target)
+    indegree.set(e.target, (indegree.get(e.target) ?? 0) + 1)
+  }
+
+  // 最长路径分层（Kahn），环上残留节点统一补到最后一层
+  const layer = new Map<string, number>()
+  const queue = nodes.filter((n) => (indegree.get(n.id) ?? 0) === 0).map((n) => n.id)
+  const expanded = new Set(queue)
+  for (const id of queue) layer.set(id, 0)
+  let cursor = 0
+  while (cursor < queue.length) {
+    const id = queue[cursor++]
+    const current = layer.get(id) ?? 0
+    for (const next of success[id] ?? []) {
+      layer.set(next, Math.max(layer.get(next) ?? 0, current + 1))
+      const left = (indegree.get(next) ?? 1) - 1
+      indegree.set(next, left)
+      if (left === 0) {
+        expanded.add(next)
+        queue.push(next)
+      }
+    }
+  }
+  let maxLayer = 0
+  for (const n of nodes) {
+    if (!layer.has(n.id)) layer.set(n.id, 0)
+    maxLayer = Math.max(maxLayer, layer.get(n.id) ?? 0)
+  }
+  // 环上节点（Kahn 无法展开）统一补到最后一层，避免与入口节点叠在原点
+  for (const n of nodes) if (!expanded.has(n.id)) layer.set(n.id, maxLayer)
+
+  // 层内顺序：保持输入顺序（Mermaid 声明序），空层不占位
+  const byLayer = new Map<number, string[]>()
+  for (const n of nodes) {
+    const l = layer.get(n.id) ?? 0
+    const bucket = byLayer.get(l)
+    if (bucket) bucket.push(n.id)
+    else byLayer.set(l, [n.id])
+  }
+  const sizeById = new Map(nodes.map((n) => [n.id, sizeOf(n)]))
+  const orderedLayers = [...byLayer.entries()].sort((a, b) => a[0] - b[0])
+
+  const positions = new Map<string, { x: number; y: number }>()
+  let offset = 0
+  for (const [, memberIds] of orderedLayers) {
+    const sizes = memberIds.map((id) => sizeById.get(id)!)
+    const maxW = Math.max(...sizes.map((s) => s.width), NODE_WIDTH)
+    const maxH = Math.max(...sizes.map((s) => s.height), NODE_HEIGHT)
+    if (direction === 'LR') {
+      let y = 0
+      memberIds.forEach((id, i) => {
+        positions.set(id, { x: offset, y })
+        y += sizes[i].height + NODE_SEP
+      })
+      offset += maxW + RANK_SEP
+    } else {
+      let x = 0
+      memberIds.forEach((id, i) => {
+        positions.set(id, { x, y: offset })
+        x += sizes[i].width + NODE_SEP
+      })
+      offset += maxH + RANK_SEP
+    }
+  }
+
+  return {
+    nodes: nodes.map((node) => {
+      const p = positions.get(node.id) ?? { x: 0, y: 0 }
+      return { ...node, position: { x: Math.round(p.x), y: Math.round(p.y) } }
+    }),
+    // 估算布局不路由连线：清掉旧 routePoints，让 GradientEdge 回退贝塞尔曲线
+    edges: edges.map((edge) => {
+      const data = { ...(edge.data ?? {}) } as Record<string, unknown>
+      delete data.routePoints
+      return { ...edge, data }
+    }),
+  }
+}
+
+async function layoutWithElk(
+  nodes: Node[],
+  edges: Edge[],
+  options: AutoLayoutOptions,
+  timeoutMs: number,
 ): Promise<{ nodes: Node[]; edges: Edge[] }> {
   const { direction = 'TB', groups, nodeSizeOverride } = options
   const effectiveNodeSize = (node: Node): Size =>
@@ -127,10 +292,11 @@ export async function autoLayout(
     ? edges.filter((e) => !isTerminal(e.source) && !isTerminal(e.target))
     : edges
 
-  const sizes = new Map<string, Size>()
+  // 按 id 建索引，避免 leafOf 里对每个节点做一次线性查找（O(N²) → O(N)）
+  const nodeById = new Map(flowNodes.map((n) => [n.id, n]))
   const leafOf = (id: string): ElkNode => {
-    const size = effectiveNodeSize(flowNodes.find((n) => n.id === id)!)
-    sizes.set(id, size)
+    const node = nodeById.get(id)
+    const size = node ? effectiveNodeSize(node) : { width: NODE_WIDTH, height: NODE_HEIGHT }
     return { id, width: size.width, height: size.height }
   }
 
@@ -184,7 +350,8 @@ export async function autoLayout(
   }
 
   const elk = await getElk()
-  const layouted = await elk.layout(graph)
+  // 超时护栏（P-4）：worker 挂起时不能让画布永久等下去
+  const layouted = await withTimeout(elk.layout(graph), timeoutMs)
 
   const layoutedNodesById = new Map<string, ElkNode>()
   const flatten = (children: ElkNode[] | undefined, offsetX: number, offsetY: number) => {

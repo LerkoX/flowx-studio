@@ -107,12 +107,66 @@ interface ModuleNodeWidgetProps {
   width: number
   height: number
   widgetProps: NodeWidgetProps
+  /** 仅供测试注入 bundle 加载器（生产一律用内置 loadWidgetBundle） */
+  loader?: (url: string) => Promise<NodeWidgetMount>
 }
 
-const ModuleNodeWidget = memo(({ url, width, height, widgetProps }: ModuleNodeWidgetProps) => {
+// 视口门控的预加载余量：距视口边缘 300px 时就开始挂载，滚动/缩放时不会有可见的
+// 「先空白后出现」闪动；但离屏更远的 widget（大图里绝大多数）不挂载
+const VIEWPORT_ROOT_MARGIN = '300px'
+
+/**
+ * props 指纹（perf P-14）：旧实现每次 render 对整份 widgetProps 做 JSON.stringify——
+ * outputs/params/paramSources 里的运行时值可达数 KB，预览期每帧都要序列化一次。
+ * 改为「基本类型按值 + 引用类型按引用」的定长数组：
+ * - store / 节点 data 的更新都是不可变写入（换新对象），引用变化即内容变化；
+ * - 若某个 widget 直接原地改 props 内的对象，指纹会漏判（约定：不可变写入）。
+ */
+function propsSignature(p: NodeWidgetProps): unknown[] {
+  const exec = p.execution
+  return [
+    p.nodeId,
+    p.nodeRef,
+    p.status,
+    p.inputs,
+    p.outputs,
+    p.params,
+    p.paramSources,
+    p.onParamsChange ?? null,
+    p.preview?.url ?? null,
+    p.preview?.progress ?? null,
+    p.preview?.jobId ?? null,
+    p.media,
+    p.theme,
+    p.locale,
+    exec?.id ?? null,
+    exec?.status ?? null,
+    exec?.durationMs ?? null,
+    exec?.startedAt ?? null,
+    exec?.completedAt ?? null,
+    exec?.errorMessage ?? null,
+    exec?.errorNodeId ?? null,
+    exec?.metadata ?? null,
+  ]
+}
+
+function sameSignature(a: unknown[] | null, b: unknown[]): boolean {
+  if (!a || a.length !== b.length) return false
+  for (let i = 0; i < b.length; i++) if (!Object.is(a[i], b[i])) return false
+  return true
+}
+
+const ModuleNodeWidgetInner = ({
+  url,
+  width,
+  height,
+  widgetProps,
+  loader,
+}: ModuleNodeWidgetProps) => {
   const { t } = useTranslation()
   // height<=0：自适应高度模式——容器不定高，由组件内容撑开（节点外壳随内容自适应）
   const autoHeight = !height || height <= 0
+  const wrapRef = useRef<HTMLDivElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const handleRef = useRef<NodeWidgetHandle | null>(null)
   const propsRef = useRef(widgetProps)
@@ -132,15 +186,51 @@ const ModuleNodeWidget = memo(({ url, width, height, widgetProps }: ModuleNodeWi
     setRetryNonce(0)
   }, [url])
 
+  // ── 视口门控（perf P-13）─────────────────────────────────────────────────
+  // 大图里 50~200 个媒体/3D widget 全部常驻会持续抢主线程与 GPU（示例 widget 在
+  // mount 后即启动 rAF + setInterval 网络轮询）。这里用 IntersectionObserver 判断
+  // 「是否在视口附近」，不在时不挂载 widget（卸载走已有的 unmount 清理），改渲染
+  // **等尺寸**占位块——尺寸必须精确，否则节点 measured 变化会触发整图重排抖动。
+  // 环境无 IntersectionObserver（jsdom 老版本/特殊宿主）时退化为「始终挂载」。
+  // 自适应高度组件（height<=0，由内容撑开节点）**不门控**：卸载后无法预知它应有的
+  // 高度，占位高度只能瞎猜——猜错会改变节点 measured → 触发整图重排抖动（P-5 的坑）。
+  // 这类组件通常也轻量（列表/文本），真正的重头（3D/视频/画布）都声明了固定高度
+  const gated = !autoHeight
+  const [inView, setInView] = useState(
+    () => !gated || typeof IntersectionObserver === 'undefined',
+  )
+  useEffect(() => {
+    if (!gated || typeof IntersectionObserver === 'undefined') return
+    const el = wrapRef.current
+    if (!el) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[entries.length - 1]
+        if (entry) setInView(entry.isIntersecting)
+      },
+      { rootMargin: VIEWPORT_ROOT_MARGIN },
+    )
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [gated])
+  const active = !gated || inView
+
   // 挂载：url 变化时重新加载并挂载（?v= 缓存破坏使重新导入后 url 变化）
   useEffect(() => {
     let cancelled = false
     setError(null)
     setLoading(true)
 
+    // 不在视口附近：不挂载（再次进入视口时重新挂载，走 moduleCache 里的已加载 bundle）
+    if (!active) return
+    // 捕获宿主节点：门控切换时 React 可能复用同一个 div（type 相同）并把 ref 置空，
+    // cleanup 里再读 containerRef 会拿不到节点，widget 自己插进容器的 DOM 就清不掉了
+    const hostEl = containerRef.current
+
     const effectiveUrl =
       retryNonce > 0 ? url + (url.includes('?') ? '&' : '?') + '_retry=' + retryNonce : url
-    loadWidgetBundle(effectiveUrl)
+    const load = loader ?? loadWidgetBundle
+    load(effectiveUrl)
       .then((mount) => {
         if (cancelled || !containerRef.current) return
         try {
@@ -179,29 +269,34 @@ const ModuleNodeWidget = memo(({ url, width, height, widgetProps }: ModuleNodeWi
       }
       handleRef.current = null
       // 组件未正确清理时兜底清空容器
-      if (containerRef.current) containerRef.current.innerHTML = ''
+      if (hostEl) hostEl.innerHTML = ''
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, retryNonce])
+  }, [url, retryNonce, active, loader])
 
   // 数据推送：props 内容变化时调用组件的 update()
-  // 注意 onParamsChange 是函数、JSON.stringify 会丢弃它，但预览/编辑模式切换
-  // 正是通过它的有无表达（只读/可写），必须显式编入 key，否则切换后组件收不到 update
-  const propsKey =
-    JSON.stringify(widgetProps) + (widgetProps.onParamsChange ? '|rw' : '|ro')
+  // 用轻量指纹代替「整份 props 的 JSON.stringify」（P-14）：预览期每帧都要重算，
+  // 而 outputs/params/paramSources 的体积可达数 KB。onParamsChange 是函数，
+  // 指纹里按「有无」编入（只读/可写切换正是靠它表达）
+  const prevSigRef = useRef<unknown[] | null>(null)
   useEffect(() => {
+    const next = propsSignature(widgetProps)
+    const unchanged = sameSignature(prevSigRef.current, next)
+    prevSigRef.current = next
+    if (unchanged) return
     if (!handleRef.current?.update) return
     try {
       handleRef.current.update(propsRef.current)
     } catch (err) {
       console.error('[ModuleNodeWidget] update failed:', err)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [propsKey])
+  }, [widgetProps, active])
 
-  if (error) {
+  // 已卸载（视口外）时只渲染等尺寸占位，不显示错误条（避免占位尺寸与实际不一致）
+  if (active && error) {
     return (
       <div
+        ref={wrapRef}
         className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-rose-500/10 border border-rose-500/20"
         style={{ width }}
       >
@@ -222,25 +317,39 @@ const ModuleNodeWidget = memo(({ url, width, height, widgetProps }: ModuleNodeWi
     )
   }
 
+  // 视口外占位：尺寸与挂载态完全一致（只对定高组件门控），保证滚出/滚入视口
+  // 不改变节点 measured（尺寸变化会触发整图重排）
+  const placeholderHeight = height
+
   return (
-    <div className="relative" style={autoHeight ? { width } : { width, height }}>
-      <div
-        ref={containerRef}
-        // nodrag/nowheel：防止组件内的拖拽/滚轮被 React Flow 画布接管
-        className="nodrag nowheel rounded-lg overflow-hidden"
-        style={autoHeight ? { width, height: 'auto', minHeight: 40 } : { width, height }}
-        onClick={(e) => e.stopPropagation()}
-        onPointerDown={(e) => e.stopPropagation()}
-      />
-      {loading && (
+    <div className="relative" ref={wrapRef} style={autoHeight ? { width } : { width, height }}>
+      {active ? (
+        <div
+          ref={containerRef}
+          // nodrag/nowheel：防止组件内的拖拽/滚轮被 React Flow 画布接管
+          className="nodrag nowheel rounded-lg overflow-hidden"
+          style={autoHeight ? { width, height: 'auto', minHeight: 40 } : { width, height }}
+          onClick={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+        />
+      ) : (
+        <div
+          data-widget-gated="1"
+          aria-hidden
+          className="rounded-lg bg-white/[0.02] border border-white/5"
+          style={{ width, height: placeholderHeight }}
+        />
+      )}
+      {active && loading && (
         <div className="absolute inset-0 flex items-center justify-center rounded-lg bg-white/[0.03] border border-white/5 pointer-events-none">
           <Loader2 size={18} className="animate-spin text-white/30" />
         </div>
       )}
     </div>
   )
-})
+}
 
+const ModuleNodeWidget = memo(ModuleNodeWidgetInner)
 ModuleNodeWidget.displayName = 'ModuleNodeWidget'
 
 export default ModuleNodeWidget

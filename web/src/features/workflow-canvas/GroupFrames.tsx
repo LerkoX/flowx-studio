@@ -1,4 +1,5 @@
-import { useNodes, useViewport } from '@xyflow/react'
+import { memo, useMemo } from 'react'
+import { useNodes, useViewport, type Node } from '@xyflow/react'
 import type { ParsedGroup } from '@/utils/mermaidParser'
 
 // 框内边距与标题栏高度（flow 坐标系）
@@ -18,6 +19,78 @@ const PALETTE = [
   { main: '251, 113, 133' }, // 玫红
 ]
 
+export interface GroupFrame {
+  id: string
+  title: string
+  /** 分组主色（"r, g, b" 形式，供 rgba() 拼接） */
+  color: string
+  /** flow 坐标系的包围盒（含内边距与标题带） */
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+/**
+ * 计算各分组的包围盒（纯函数，便于测试）。
+ *
+ * 复杂度 O(N + ΣM)：先建「节点 → 首个所属分组」索引，再单次遍历节点累加边界，
+ * 避免每个分组都对全部节点做一次 filter + includes（O(G·N·M)，200 节点 × 16 组时
+ * 每次 pan/zoom 帧都要算上万次比较）。与 AutoLayout 同口径：一个节点只归属
+ * 首个包含它的分组，重复/嵌套分组的后续出现位置忽略。
+ */
+export function computeGroupFrames(nodes: Node[], groups: ParsedGroup[]): GroupFrame[] {
+  if (groups.length === 0) return []
+  const groupIndexByNode = new Map<string, number>()
+  groups.forEach((g, idx) => {
+    for (const id of g.nodeIds) if (!groupIndexByNode.has(id)) groupIndexByNode.set(id, idx)
+  })
+
+  const bounds = groups.map(() => ({
+    minX: Infinity,
+    minY: Infinity,
+    maxX: -Infinity,
+    maxY: -Infinity,
+  }))
+
+  for (const n of nodes) {
+    const idx = groupIndexByNode.get(n.id)
+    if (idx === undefined) continue
+    const b = bounds[idx]
+    const w = n.measured?.width ?? FALLBACK_W
+    const h = n.measured?.height ?? FALLBACK_H
+    if (n.position.x < b.minX) b.minX = n.position.x
+    if (n.position.y < b.minY) b.minY = n.position.y
+    if (n.position.x + w > b.maxX) b.maxX = n.position.x + w
+    if (n.position.y + h > b.maxY) b.maxY = n.position.y + h
+  }
+
+  const frames: GroupFrame[] = []
+  groups.forEach((g, idx) => {
+    const b = bounds[idx]
+    if (!Number.isFinite(b.minX) || !Number.isFinite(b.minY)) return
+    frames.push({
+      id: g.id,
+      title: g.title,
+      color: PALETTE[idx % PALETTE.length].main,
+      x: b.minX - PAD,
+      y: b.minY - PAD - TITLE_H,
+      w: b.maxX - b.minX + PAD * 2,
+      h: b.maxY - b.minY + PAD * 2 + TITLE_H,
+    })
+  })
+  return frames
+}
+
+// 标题屏幕坐标（相对画布容器左上角）：位于框顶部标题带内，垂直居中，
+// 与节点区域（标题带下方）完全隔离
+function titlePos(f: GroupFrame, zoom: number, vx: number, vy: number) {
+  return {
+    x: f.x * zoom + vx + 16 * zoom,
+    y: f.y * zoom + vy + (TITLE_H / 2) * zoom,
+  }
+}
+
 /**
  * flowchart subgraph 分组的背景框覆盖层。
  *
@@ -28,49 +101,21 @@ const PALETTE = [
  * - 标题层独立 z-index 5（高于节点渲染层），缩小时标题不被节点遮盖，
  *   且通过 maxWidth + ellipsis 约束在框宽以内；
  * - pointer-events: none，不拦截画布任何交互。
+ *
+ * 性能（perf P-7）：包围盒计算搬进 useMemo，依赖只有「节点集合 + 分组定义」——
+ * 平移/缩放只改 viewport（每帧都会重渲染），但不会重算包围盒（旧实现在 render
+ * 里现算，pan 的每一帧都做一遍 O(G·N·M) 的成员筛选）。
  */
-export default function GroupFrames({ groups }: { groups: ParsedGroup[] }) {
+const GroupFrames = memo(function GroupFrames({ groups }: { groups: ParsedGroup[] }) {
   const nodes = useNodes()
   const { x: vx, y: vy, zoom } = useViewport()
 
-  if (groups.length === 0) return null
-
-  const frames = groups
-    .map((g, idx) => {
-      const members = nodes.filter((n) => g.nodeIds.includes(n.id))
-      if (members.length === 0) return null
-      let minX = Infinity
-      let minY = Infinity
-      let maxX = -Infinity
-      let maxY = -Infinity
-      for (const n of members) {
-        const w = n.measured?.width ?? FALLBACK_W
-        const h = n.measured?.height ?? FALLBACK_H
-        minX = Math.min(minX, n.position.x)
-        minY = Math.min(minY, n.position.y)
-        maxX = Math.max(maxX, n.position.x + w)
-        maxY = Math.max(maxY, n.position.y + h)
-      }
-      return {
-        id: g.id,
-        title: g.title,
-        color: PALETTE[idx % PALETTE.length].main,
-        x: minX - PAD,
-        y: minY - PAD - TITLE_H,
-        w: maxX - minX + PAD * 2,
-        h: maxY - minY + PAD * 2 + TITLE_H,
-      }
-    })
-    .filter((f): f is NonNullable<typeof f> => f !== null)
+  const frames = useMemo(
+    () => (groups.length > 0 ? computeGroupFrames(nodes, groups) : []),
+    [nodes, groups],
+  )
 
   if (frames.length === 0) return null
-
-  // 标题屏幕坐标（相对画布容器左上角）：位于框顶部标题带内，垂直居中，
-  // 与节点区域（标题带下方）完全隔离
-  const titlePos = (f: (typeof frames)[number]) => ({
-    x: f.x * zoom + vx + 16 * zoom,
-    y: f.y * zoom + vy + (TITLE_H / 2) * zoom,
-  })
 
   return (
     <>
@@ -111,7 +156,7 @@ export default function GroupFrames({ groups }: { groups: ParsedGroup[] }) {
         }}
       >
         {frames.map((f) => {
-          const p = titlePos(f)
+          const p = titlePos(f, zoom, vx, vy)
           return (
             <span
               key={f.id}
@@ -143,4 +188,6 @@ export default function GroupFrames({ groups }: { groups: ParsedGroup[] }) {
       </div>
     </>
   )
-}
+})
+
+export default GroupFrames

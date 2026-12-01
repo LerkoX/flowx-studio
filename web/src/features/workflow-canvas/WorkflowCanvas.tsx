@@ -15,7 +15,7 @@ import '@xyflow/react/dist/style.css'
 import GlowNode from '@/components/GlowNode'
 import TerminalNode from '@/components/TerminalNode'
 import GradientEdge from '@/components/GradientEdge'
-import { autoLayout } from './AutoLayout'
+import { autoLayout, type LayoutDegradedReason } from './AutoLayout'
 import { useWorkflowStore } from '@/stores/workflowStore'
 import { useExecutionStore } from '@/stores/executionStore'
 import { syncCanvasStatusesFromExecutionNodes, selectExecutionAndSync } from './executionSelection'
@@ -26,7 +26,7 @@ import GroupFrames from './GroupFrames'
 import { updateWorkflow, getWorkflow, getWorkflowExecutors, getExecutions, getExecution, getExecutionMedia } from '@/services/workflowService'
 import { resolveNodes } from '@/services/nodeService'
 import type { NodeDefinition } from '@/types/node'
-import type { ExecutorResolutionResult, OutputIncompleteReason } from '@/types/workflow'
+import type { ExecutorResolutionResult, NodeRuntimeData, OutputIncompleteReason } from '@/types/workflow'
 import { useEventStream } from '@/services/eventService'
 import { ApiError } from '@/services/api'
 import { toast } from '@/stores/toastStore'
@@ -36,6 +36,11 @@ import { useTranslation } from 'react-i18next'
 
 const nodeTypes = { glowNode: GlowNode, terminalNode: TerminalNode }
 const edgeTypes = { gradientEdge: GradientEdge }
+
+// 预览帧节流窗口（perf P-14）：GPU 生成期同一节点可达 1~10 fps，逐帧写 store 会让
+// widget 的 <img>/canvas 每帧重新解码。合并到 ~5fps（窗口内只保留最后一帧，trailing），
+// 最后一帧一定会送达，中间帧仅用于推进进度条
+const NODE_PREVIEW_THROTTLE_MS = 200
 
 // 实测尺寸重排的防抖窗口：收缩/展开会让 ResizeObserver 在 300ms 过渡里连续上报
 // 中间尺寸，等尺寸稳定再跑 ELK，避免中间态布局反复落地
@@ -234,6 +239,63 @@ function executorFieldsFor(
   }
 }
 
+// ── 运行期数据注入（perf P-10）───────────────────────────────────────────────
+// xyflow 的 nodes 是 state：定向补丁必须生成新数组，但**只替换目标节点对象**——
+// 其余节点保持引用相等，GlowNode/TerminalNode 的 memo 因此整片跳过（旧实现每次
+// 预览帧都对全部节点做一遍 data 映射并让所有节点对象换代，连带整图重建 reconcile）。
+
+/** 把一份运行时数据合并进单个节点；无变化时返回 null（调用方可保持原引用） */
+function patchedRuntimeNode(node: Node, runtime: NodeRuntimeData | undefined): Node | null {
+  const cur = node.data as Record<string, unknown>
+  const inputs = runtime?.inputs
+  const outputs = runtime?.outputs
+  const preview = runtime?.preview
+  const media = runtime?.media
+  // 引用未变直接跳过：store 的 merge 写只对真正变化的节点换新对象
+  if (
+    cur.inputs === inputs &&
+    cur.outputs === outputs &&
+    cur.preview === preview &&
+    cur.media === media
+  ) {
+    return null
+  }
+  return { ...node, data: { ...cur, inputs, outputs, preview, media } }
+}
+
+/**
+ * 定向补丁：只更新 nodeId 对应的节点（其余节点对象引用不变）。
+ * 返回原数组表示无变化——调用方据此跳过 setNodes 的 re-render。
+ */
+export function syncRuntimeDataForNode(
+  nodes: Node[],
+  nodeId: string,
+  runtime: NodeRuntimeData | undefined,
+): Node[] {
+  const index = nodes.findIndex((n) => n.id === nodeId)
+  if (index < 0) return nodes
+  const patched = patchedRuntimeNode(nodes[index], runtime)
+  if (!patched) return nodes
+  const next = nodes.slice()
+  next[index] = patched
+  return next
+}
+
+/** 全表兜底同步（冷路径）：逐节点比引用，只替换真正变化的节点对象 */
+export function syncRuntimeDataForAll(
+  nodes: Node[],
+  runtimeMap: Record<string, NodeRuntimeData>,
+): Node[] {
+  let next: Node[] | null = null
+  for (let i = 0; i < nodes.length; i++) {
+    const patched = patchedRuntimeNode(nodes[i], runtimeMap[nodes[i].id])
+    if (!patched) continue
+    if (!next) next = nodes.slice()
+    next[i] = patched
+  }
+  return next ?? nodes
+}
+
 function WorkflowCanvasInner({
   action,
   onShowHistory,
@@ -241,7 +303,31 @@ function WorkflowCanvasInner({
   action?: React.ReactNode
   onShowHistory?: () => void
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  // 布局降级提示（P-3/P-4）：解析失败与布局失败是两条独立通路，文案必须分开——
+  // 旧实现把 ELK 超时/崩溃冒泡到解析的 catch，用户看到的是「图语法错误」而画布被清空。
+  // 同一会话每类原因只提示一次：布局在每次节点尺寸变化时都可能重试，不能反复弹
+  const layoutNotifyRef = useRef<Set<LayoutDegradedReason>>(new Set())
+  // 语言经 ref 读取：回调保持稳定引用（否则切换语言会让解析 effect 依赖变化而重跑整图）
+  const langRef = useRef(i18n.language)
+  langRef.current = i18n.language
+  const notifyLayoutDegraded = useCallback(
+    (reason: LayoutDegradedReason) => {
+      if (layoutNotifyRef.current.has(reason)) return
+      layoutNotifyRef.current.add(reason)
+      const en = (langRef.current || 'zh-CN').startsWith('en')
+      toast.error(
+        reason === 'timeout'
+          ? en
+            ? 'Graph layout timed out — showing an estimated layout.'
+            : '自动布局超时（5s），已降级为估算布局；可切换布局方向或收缩/展开节点重试'
+          : en
+            ? 'Graph layout failed — showing an estimated layout.'
+            : '自动布局失败，已降级为估算布局（图结构本身已正确解析）',
+      )
+    },
+    [],
+  )
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([])
   // flowchart subgraph 分组（stateDiagram 图恒为空数组，不渲染分组框）
   const [graphGroups, setGraphGroups] = useState<ParsedGroup[]>([])
@@ -276,7 +362,11 @@ function WorkflowCanvasInner({
   const nodeStatuses = useWorkflowStore((s) => s.nodeStatuses)
   const nodeCompletedAt = useWorkflowStore((s) => s.nodeCompletedAt)
   const nodePrevCompletedAt = useWorkflowStore((s) => s.nodePrevCompletedAt)
-  const nodeRuntimeData = useWorkflowStore((s) => s.nodeRuntimeData)
+  // 运行时数据（入参/返回/预览帧/媒体）**不再整表订阅**（perf P-10）：
+  // 每个节点 GlowNode 按自己的 id 订阅所需切片，画布只在「条目数变化」时做一次
+  // 全表兜底同步（新节点首帧 / 退出回放清空），其余路径按事件涉及的节点定向补丁。
+  // 整表订阅的代价：任何一帧预览都会让整块画布组件重渲染 + 对全部节点做 O(N) data 映射
+  const runtimeEntryCount = useWorkflowStore((s) => Object.keys(s.nodeRuntimeData).length)
   const updateNodeStatus = useWorkflowStore((s) => s.updateNodeStatus)
   const setNodeRuntimeData = useWorkflowStore((s) => s.setNodeRuntimeData)
   // 顶栏一键收缩/展开所有节点：全局信号下发到各节点组件，尺寸变化触发实测重排
@@ -561,6 +651,8 @@ function WorkflowCanvasInner({
               icon: nodeDef?.icon,
               inputs: curRuntimeData[n.id]?.inputs,
               outputs: curRuntimeData[n.id]?.outputs,
+              preview: curRuntimeData[n.id]?.preview,
+              media: curRuntimeData[n.id]?.media,
               direction,
               nodeRef: nodeDef?.name,
               nodeDbId: nodeDef?.id,
@@ -597,8 +689,16 @@ function WorkflowCanvasInner({
           },
         }))
 
-        const { nodes: layoutedNodes, edges: layoutedEdges } = await autoLayout(rawNodes, rawEdges, { direction, groups: parsedGroups })
+        // 布局失败/超时不再冒泡到解析的 catch（那会把「布局超时」误报成「图语法错误」并清空画布）：
+        // autoLayout 内部已降级为估算布局并带回 degraded 原因，这里只做一次性提示，
+        // 画布照常渲染（节点按分层网格排开，用户仍可继续操作/重试）
+        const {
+          nodes: layoutedNodes,
+          edges: layoutedEdges,
+          degraded,
+        } = await autoLayout(rawNodes, rawEdges, { direction, groups: parsedGroups })
         if (cancelled) return
+        if (degraded) notifyLayoutDegraded(degraded)
         // 与当前画布 diff：后台（CLI/API）更新带来的新增节点逐个延迟挂载，
         // 配合节点组件的入场弹簧动画形成依次出现的丝滑效果；
         // 被删节点打 leaving 标记播缩小淡出动画后再移除；
@@ -803,8 +903,16 @@ function WorkflowCanvasInner({
     // 防抖到尺寸稳定后再跑 ELK，避免中间态布局反复抢占最终布局
     const timer = setTimeout(() => {
       autoLayout(nodesRef.current, edgesRef.current, { direction, groups: graphGroupsRef.current })
-        .then(({ nodes: layoutedNodes, edges: layoutedEdges }) => {
+        .then(({ nodes: layoutedNodes, edges: layoutedEdges, degraded }) => {
           if (cancelled) return
+          if (degraded) {
+            // 重排超时/失败：保留当前位置（估算布局只会让节点跳一次更差的位置），
+            // 并清除去重 key，等下一次尺寸变化再试
+            console.warn('Measured-size relayout degraded:', degraded)
+            layoutKeyRef.current = ''
+            notifyLayoutDegraded(degraded)
+            return
+          }
           layoutKeyRef.current = measuredSizeKey
           setNodes(layoutedNodes)
           setEdges(layoutedEdges)
@@ -819,7 +927,7 @@ function WorkflowCanvasInner({
       cancelled = true
       clearTimeout(timer)
     }
-  }, [measuredSizeKey, direction, layoutEpoch, setNodes, setEdges])
+  }, [measuredSizeKey, direction, layoutEpoch, setNodes, setEdges, notifyLayoutDegraded])
 
   // 实时同步执行状态：空状态表（退出回放态/新执行开始）时全量复位为 idle，
   // 不能 early-return，否则上一轮的着色会残留在节点上
@@ -869,49 +977,93 @@ function WorkflowCanvasInner({
     })
   }, [nodeStatuses, nodeCompletedAt, nodePrevCompletedAt, setNodes, setEdges])
 
-  // 同步节点运行时数据（入参/返回/实时预览）：退出回放态时 nodeRuntimeData 清空，
-  // 此处同步清掉节点上残留的 inputs/outputs/preview，不能 early-return
+  // 运行期数据注入（perf P-10）：
+  // ① 定向补丁：SSE/回放同步已知 payload.node_id（node_complete 输出、媒体产物、
+  //    回放播种），只替换该节点对象，其余节点保持引用 → xyflow 只重渲染这一个节点；
+  // ② 全表兜底（冷路径）：仅在「运行时数据条目数变化」时跑一次——新节点首次有数据
+  //    （0→1）、退出回放整表清空（N→0），保留原有语义（重建后仍能把已恢复的
+  //    inputs/outputs/preview/media 摆回画布）。
+  // 注意：实时预览帧（node_preview/frame）走 GlowNode 自己的 store 订阅，**不经过**
+  // 这里的 data 注入——那是执行态最高频的路径，注入会让画布每帧重建 nodes 数组。
+  const syncAllNodeRuntime = useCallback(() => {
+    const runtimeMap = useWorkflowStore.getState().nodeRuntimeData
+    setNodes((nds) => syncRuntimeDataForAll(nds, runtimeMap))
+  }, [setNodes])
+  const patchNodeRuntime = useCallback(
+    (nodeId: string) => {
+      // store 的 set 是同步的：调用方 setNodeRuntimeData 之后立刻取到的就是新值
+      const runtime = useWorkflowStore.getState().nodeRuntimeData[nodeId]
+      setNodes((nds) => syncRuntimeDataForNode(nds, nodeId, runtime))
+    },
+    [setNodes],
+  )
   useEffect(() => {
-    setNodes((nds) => {
-      let changed = false
-      const next = nds.map((node) => {
-        const runtime = nodeRuntimeData[node.id]
-        const inputs = runtime?.inputs
-        const outputs = runtime?.outputs
-        const preview = runtime?.preview
-        const media = runtime?.media
+    syncAllNodeRuntime()
+  }, [runtimeEntryCount, syncAllNodeRuntime])
 
-        // 引用未变直接跳过：一次更新中大多数节点没有变化
-        if (
-          inputs === node.data.inputs &&
-          outputs === node.data.outputs &&
-          preview === node.data.preview &&
-          media === node.data.media
-        ) {
-          return node
-        }
-
-        changed = true
-        return {
-          ...node,
-          data: {
-            ...node.data,
-            inputs,
-            outputs,
-            preview,
-            media,
-          },
-        }
-      })
-      // 全部节点引用未变：返回原数组（同引用），避免 setNodes 触发新渲染与本 effect 互循环
-      return changed ? next : nds
-    })
-    // nodes 加入依赖：选中执行后画布会被「执行快照」整套重建（node.data 运行时字段被重置），
-    // 必须在重建后把 nodeRuntimeData 已恢复的 inputs/outputs/preview 重新摆回画布——否则
-    // 历史回放的预览帧会被重建冲掉（outputs 因在重建时机播种而幸免）。无变化时返回原数组
-    // 引用，不会与 setNodes 形成无限循环。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nodeRuntimeData, nodes, setNodes])
+  // 预览帧写入（节流后的真正落地）：只写 store（目标节点自己订阅，见下方注释）。
+  // executionId 是排队时的事件归属：节流窗口内用户可能已切/退执行，落地前必须
+  // 重新校验（否则上一执行的帧会在 resetNodeRuntimeData 之后回灌到画布上）
+  type PreviewUpdate = { progress?: number; job_id?: string; path?: string; executionId?: string }
+  const applyPreviewFrame = useCallback(
+    (nodeId: string, update: PreviewUpdate) => {
+      if (
+        update.executionId !== undefined &&
+        String(update.executionId) !== useExecutionStore.getState().selectedExecutionId
+      ) {
+        return
+      }
+      const existing = useWorkflowStore.getState().nodeRuntimeData[nodeId]?.preview
+      const url = update.path
+        ? `/api/v1/media/file?path=${encodeURIComponent(update.path)}&t=${Date.now()}`
+        : existing?.url
+      if (!url) {
+        // 还没有任何帧（物化未完成）：仅刷新进度条，等带 path 的事件补上帧地址
+        if (existing) setNodeRuntimeData(nodeId, { preview: { ...existing, progress: update.progress } })
+      } else {
+        setNodeRuntimeData(nodeId, {
+          preview: { url, progress: update.progress, jobId: update.job_id || undefined },
+        })
+      }
+      // 刻意**不**做 data 注入：预览帧是执行态最热的路径，而 GlowNode 自己按 id
+      // 订阅 store 里的 preview（见 GlowNode 的 runtime 订阅）——注入会让画布组件
+      // 每帧重建 nodes 数组，连带 MiniMap/GroupFrames/工具栏整片 reconcile。
+      // 这里写 store 即可：只有目标节点那一个 GlowNode 重渲染（O(N) → O(1)）
+    },
+    [setNodeRuntimeData],
+  )
+  // 每节点一个合并槽：窗口内只保留最新一帧（trailing flush），避免逐帧解码
+  const previewSlotsRef = useRef<
+    Map<string, { timer: ReturnType<typeof setTimeout> | null; pending: PreviewUpdate | null }>
+  >(new Map())
+  const queuePreviewFrame = useCallback(
+    (nodeId: string, update: PreviewUpdate) => {
+      const slots = previewSlotsRef.current
+      let slot = slots.get(nodeId)
+      if (!slot) {
+        slot = { timer: null, pending: null }
+        slots.set(nodeId, slot)
+      }
+      slot.pending = update
+      if (slot.timer) return
+      const self = slot
+      slot.timer = setTimeout(() => {
+        self.timer = null
+        const pending = self.pending
+        self.pending = null
+        if (pending) applyPreviewFrame(nodeId, pending)
+      }, NODE_PREVIEW_THROTTLE_MS)
+    },
+    [applyPreviewFrame],
+  )
+  // 卸载时清掉挂起的节流定时器（画布切换/退出页面不留悬挂任务）
+  useEffect(() => {
+    const slots = previewSlotsRef.current
+    return () => {
+      for (const slot of slots.values()) if (slot.timer) clearTimeout(slot.timer)
+      slots.clear()
+    }
+  }, [])
 
   const selectedExecution = useExecutionStore((s) => s.selectedExecution)
 
@@ -1013,8 +1165,9 @@ function WorkflowCanvasInner({
     }
     for (const [nodeId, outputs] of Object.entries(byNode)) {
       setNodeRuntimeData(nodeId, { outputs })
+      patchNodeRuntime(nodeId)
     }
-  }, [selectedExecution, setNodeRuntimeData])
+  }, [selectedExecution, setNodeRuntimeData, patchNodeRuntime])
 
   // 恢复节点预览（路线 A）：刷新页面/切换执行后拉媒体产物清单，把 kind=frame 的
   // 最新一份还原为 preview（物化缓存在磁盘，Studio 重启/第三方断网后仍可供给）；
@@ -1049,6 +1202,7 @@ function WorkflowCanvasInner({
               url: `/api/v1/media/file?path=${encodeURIComponent(it.path)}&t=${new Date(it.updatedAt).getTime()}`,
             },
           })
+          patchNodeRuntime(nodeId)
         }
         for (const [nodeId, kindMap] of Object.entries(latestByKind)) {
           const media: Record<string, string> = {}
@@ -1056,13 +1210,14 @@ function WorkflowCanvasInner({
             media[kind] = `/api/v1/media/file?path=${encodeURIComponent(it.path)}&t=${new Date(it.updatedAt).getTime()}`
           }
           setNodeRuntimeData(nodeId, { media })
+          patchNodeRuntime(nodeId)
         }
       })
       .catch(() => {})
     return () => {
       cancelled = true
     }
-  }, [selectedExecutionId, setNodeRuntimeData])
+  }, [selectedExecutionId, setNodeRuntimeData, patchNodeRuntime])
 
   // 订阅 SSE 事件
   // 注意：/api/v1/events 是**全局流**——所有流水线的执行事件都推过来（无 workflow 过滤）。
@@ -1260,33 +1415,24 @@ function WorkflowCanvasInner({
       // 按 kind 分流：只有 frame（含缺省，兼容旧节点）驱动画布预览帧；其它 kind
       //（如节点执行时物化的输入原图 kind=input）存进 media 映射——否则输入原图会把
       // 过程帧顶掉（widget 的对比区靠 media.input 拿原图，见 compareInput 区）。
+      const nodeId = payload.node_id
       const kind = payload.kind || 'frame'
       if (kind !== 'frame') {
         if (!payload.path) return
         const mediaUrl = `/api/v1/media/file?path=${encodeURIComponent(payload.path)}&t=${Date.now()}`
-        const prevMedia = useWorkflowStore.getState().nodeRuntimeData[payload.node_id]?.media
-        setNodeRuntimeData(payload.node_id, {
+        const prevMedia = useWorkflowStore.getState().nodeRuntimeData[nodeId]?.media
+        setNodeRuntimeData(nodeId, {
           media: { ...(prevMedia || {}), [kind]: mediaUrl },
         })
+        patchNodeRuntime(nodeId)
         return
       }
-      const existing = useWorkflowStore.getState().nodeRuntimeData[payload.node_id]?.preview
-      const url = payload.path
-        ? `/api/v1/media/file?path=${encodeURIComponent(payload.path)}&t=${Date.now()}`
-        : existing?.url
-      if (!url) {
-        // 还没有任何帧（物化未完成）：仅刷新进度条，等带 path 的事件补上帧地址
-        if (existing) {
-          setNodeRuntimeData(payload.node_id, { preview: { ...existing, progress: payload.progress } })
-        }
-        return
-      }
-      setNodeRuntimeData(payload.node_id, {
-        preview: {
-          url,
-          progress: payload.progress,
-          jobId: payload.job_id || undefined,
-        },
+      // 帧事件走 ~5fps 合并（trailing）：窗口内只保留最新一帧，最后一帧必达（P-14）
+      queuePreviewFrame(nodeId, {
+        progress: payload.progress,
+        job_id: payload.job_id,
+        path: payload.path,
+        executionId: payload.execution_id !== undefined ? String(payload.execution_id) : undefined,
       })
       return
     }
@@ -1315,6 +1461,7 @@ function WorkflowCanvasInner({
             normalized[k] = typeof v === 'string' ? v : JSON.stringify(v)
           }
           setNodeRuntimeData(payload.node_id, { outputs: normalized })
+          patchNodeRuntime(payload.node_id)
         }
       }
       return

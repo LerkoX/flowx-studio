@@ -14,7 +14,7 @@ import OutputExplorer from '@/components/OutputExplorer'
 import { useCanvasOverview, useOverviewTitleScale } from '@/features/workflow-canvas/useCanvasOverview'
 import type { NodeWidgetExecution, NodeWidgetParamSource, NodeWidgetProps } from '@/types/nodeWidget'
 import type { NodeUIConfig } from '@/types/node'
-import type { NodePreview } from '@/types/workflow'
+import type { NodePreview, NodeRuntimeData } from '@/types/workflow'
 import type { ExecutionStatus } from '@/types/execution'
 import type { NodeWidgetStatus } from '@/types/nodeWidget'
 import type { ExecutorInstanceInfo, NodeExecutorInfo, OutputIncompleteReason } from '@/types/workflow'
@@ -204,6 +204,15 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   const runningHere =
     isExecuting && (!runningWorkflowId || runningWorkflowId === currentWorkflowId)
   const pendingDuringRun = runningHere && status === 'idle'
+  // 本节点自己的运行期数据切片（perf P-10）：整表订阅已从画布移除，改由每个节点
+  // 按 id 订阅——别的节点的预览帧/输出更新不会唤醒本组件。store 里没有本节点条目时
+  // 回退 data 里的构建期种子（回放态首帧、图重建后的首渲染仍可用）。
+  const runtime = useWorkflowStore((s) => s.nodeRuntimeData[nodeData.id] as NodeRuntimeData | undefined)
+  const inputs = runtime ? runtime.inputs : nodeData.inputs
+  const outputs = runtime ? runtime.outputs : nodeData.outputs
+  const preview = runtime ? runtime.preview : nodeData.preview
+  const media = runtime ? runtime.media : nodeData.media
+
   // 仅带 UI 组件的节点订阅运行时数据，且收窄到本节点 paramSources 实际引用的
   // 上游节点输出键（kind === 'node' 的 nodeId.field）：若订阅整个 nodeRuntimeData
   // 映射，任何节点的预览帧/输出更新都会换代整个 map，唤醒所有带 UI 的节点重渲染
@@ -265,26 +274,26 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
       nodeId: nodeData.id,
       nodeRef: nodeData.nodeRef || '',
       status,
-      inputs: nodeData.inputs || [],
-      outputs: nodeData.outputs || {},
+      inputs: inputs || [],
+      outputs: outputs || {},
       params: nodeData.params || {},
       paramSources,
       onParamsChange: interactive ? nodeData.onParamsChange : undefined,
       execution: toWidgetExecution(selectedExecution),
       // 实时预览帧透传给节点自定义 UI（组件自行渲染，外壳不渲染预览）
-      preview: nodeData.preview,
+      preview,
       // 其它媒体产物（kind → URL）：目前用于 kind=input 的输入原图，供对比控件
       // 在推理服务对象被驱逐后仍能复现原图
-      media: nodeData.media,
+      media,
       theme,
       locale: typeof navigator !== 'undefined' ? navigator.language : 'zh-CN',
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }),
-    [nodeData.id, nodeData.nodeRef, status, nodeData.inputs, nodeData.outputs, nodeData.params, paramSources, nodeData.onParamsChange, interactive, selectedExecution, nodeData.preview, nodeData.media, theme]
+    [nodeData.id, nodeData.nodeRef, status, inputs, outputs, nodeData.params, paramSources, nodeData.onParamsChange, interactive, selectedExecution, preview, media, theme]
   )
 
-  const hasInputs = nodeData.inputs && nodeData.inputs.length > 0
-  const hasOutputs = nodeData.outputs && Object.keys(nodeData.outputs).length > 0
+  const hasInputs = inputs && inputs.length > 0
+  const hasOutputs = outputs && Object.keys(outputs).length > 0
   const hasDetails = hasInputs || hasOutputs
   const leaving = nodeData.leaving === true
 
@@ -592,9 +601,9 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                   className="w-full flex items-center justify-between text-[11px] text-white/40 hover:text-white/60 transition-colors"
                 >
                   <span>
-                    {hasInputs && t('canvas.inputsCount', { count: nodeData.inputs!.length })}
+                    {hasInputs && t('canvas.inputsCount', { count: inputs!.length })}
                     {hasInputs && hasOutputs && ' | '}
-                    {hasOutputs && t('canvas.outputsCount', { count: Object.keys(nodeData.outputs!).length })}
+                    {hasOutputs && t('canvas.outputsCount', { count: Object.keys(outputs!).length })}
                   </span>
                   {!collapsed ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
                 </button>
@@ -606,7 +615,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                       <div className="mb-2">
                         <div className="text-[11px] text-white/30 uppercase tracking-wider mb-1">{t('canvas.inputs')}</div>
                         <div className="flex flex-wrap gap-1">
-                          {nodeData.inputs!.map((input) => (
+                          {inputs!.map((input) => (
                             <span
                               key={input}
                               className="text-[11px] px-1.5 py-0.5 rounded bg-white/5 text-white/50 border border-white/5"
@@ -618,7 +627,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                       </div>
                     )}
                     {hasOutputs && (
-                      <OutputExplorer outputs={nodeData.outputs!} compact />
+                      <OutputExplorer outputs={outputs!} compact />
                     )}
                   </div>
                 )}
@@ -630,7 +639,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                   <div className="mb-2">
                     <div className="text-[11px] text-white/30 uppercase tracking-wider mb-1">{t('canvas.inputs')}</div>
                     <div className="flex flex-wrap gap-1">
-                      {nodeData.inputs!.map((input) => (
+                      {inputs!.map((input) => (
                         <span
                           key={input}
                           className="text-[11px] px-1.5 py-0.5 rounded bg-white/5 text-white/50 border border-white/5"
@@ -642,7 +651,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                   </div>
                 )}
                 {hasOutputs && (
-                  <OutputExplorer outputs={nodeData.outputs!} compact />
+                  <OutputExplorer outputs={outputs!} compact />
                 )}
               </>
             )}
