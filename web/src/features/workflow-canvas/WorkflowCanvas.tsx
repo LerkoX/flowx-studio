@@ -380,6 +380,25 @@ function WorkflowCanvasInner({
   // 实测尺寸重排的去重 key（不含位置，重排只改 position 不会循环）。
   // 语义是「**已经落地**的尺寸集合」，只有布局真正应用后才写入——详见实测重排 effect
   const layoutKeyRef = useRef('')
+  // 布局代次（perf P-5 竞态）：画布有两条独立的布局通路——
+  // ① 图重建（解析 effect，用估算尺寸）② 实测尺寸重排（尺寸变化防抖）。
+  // 两条通路各自 await 一次 async 布局，谁先返回谁先写位置；于是旧请求晚到就会
+  // 覆盖新结果（E2E round4 实测：超时降级的紧凑布局先落地，随后用估算尺寸算完的
+  // 旧布局又把它盖掉）。用「领票 → 落地验票」保证**后发者优先**：
+  // 每次发起布局领一张单调递增的票，落地时票号若小于已落地的最大票号，
+  // 说明更新的布局已经写过位置，本次结果直接丢弃。
+  const layoutTicketRef = useRef(0)
+  const appliedLayoutTicketRef = useRef(0)
+  const claimLayoutTicket = useCallback(() => {
+    layoutTicketRef.current += 1
+    return layoutTicketRef.current
+  }, [])
+  const commitLayoutTicket = useCallback((ticket: number) => {
+    // 过期结果：更新的布局（票号更大）已经落地过，本次不得写回
+    if (ticket < appliedLayoutTicketRef.current) return false
+    appliedLayoutTicketRef.current = ticket
+    return true
+  }, [])
   // 请求一次实测重排的信号：入场/退场 stagger 动画期间实测重排被跳过，
   // 动画结束后靠它再触发一次（此时尺寸已稳定，不能只清 key 等状态变化）
   const [layoutEpoch, setLayoutEpoch] = useState(0)
@@ -681,7 +700,6 @@ function WorkflowCanvasInner({
 
     parseWorkflowGraph(yamlConfig)
       .then(async ({ nodes: parsedNodes, edges: parsedEdges, groups: parsedGroups }) => {
-        setGraphGroups(parsedGroups ?? [])
         // 本次重建的位置全部来自估算尺寸（rawNodes 是全新对象，没有 measured，
         // AutoLayout 只能按 ui 配置占位），此前那次「按实测尺寸重排」的去重 key
         // 随之失效：若不清空，重建后实测尺寸与上一份恰好相同时（折叠态切换
@@ -765,12 +783,42 @@ function WorkflowCanvasInner({
         // 布局失败/超时不再冒泡到解析的 catch（那会把「布局超时」误报成「图语法错误」并清空画布）：
         // autoLayout 内部已降级为估算布局并带回 degraded 原因，这里只做一次性提示，
         // 画布照常渲染（节点按分层网格排开，用户仍可继续操作/重试）
+        // 竞态守卫（布局代次令牌，perf P-5）：布局在飞期间实测重排（防抖后发起，
+        // 票号必然更大）可能已经落地——按「后发者优先」本次解析结果算过期，直接写回
+        // 会把画布盖回旧位置（E2E round4 实测：超时降级的紧凑布局先落地，随后旧
+        // 长带结果又把它盖掉）。但解析布局承载的是**新图结构**，纯丢弃等于丢图
+        // （新图永不落地，直到下一次结构/尺寸变化才自愈——大图 ELK 长达 20~30s，
+        // 飞行窗口里一次收缩/展开就能踩中）。因此过期后限量重发（复用同一份
+        // rawNodes/rawEdges）：重发的票号最大，落地必然生效；连续超限则放弃并
+        // 告警，画布保持较新布局，等下一次依赖变化自然重跑。
+        const PARSE_LAYOUT_MAX_REISSUES = 2
+        let attemptTicket = claimLayoutTicket()
+        let result = await autoLayout(rawNodes, rawEdges, { direction, groups: parsedGroups })
+        let reissues = 0
+        for (;;) {
+          if (cancelled) return
+          // 过期结果不得写回：期间可能有更新的布局（实测尺寸重排）已经落地
+          if (commitLayoutTicket(attemptTicket)) break
+          if (reissues >= PARSE_LAYOUT_MAX_REISSUES) {
+            console.warn(
+              `[canvas] parse layout superseded ${reissues + 1} times while in flight; giving up ` +
+                '(canvas keeps the newer layout until the next structure/size change)',
+            )
+            return
+          }
+          reissues += 1
+          console.warn('[canvas] parse layout superseded while in flight; re-issuing with a fresh ticket')
+          attemptTicket = claimLayoutTicket()
+          result = await autoLayout(rawNodes, rawEdges, { direction, groups: parsedGroups })
+        }
         const {
           nodes: layoutedNodes,
           edges: layoutedEdges,
           degraded,
-        } = await autoLayout(rawNodes, rawEdges, { direction, groups: parsedGroups })
-        if (cancelled) return
+        } = result
+        // 分组框与已落地的节点一起切换：提前 setGraphGroups 会在「解析被丢弃/重发」
+        // 的窗口里让 GroupFrames 按新图分组去包旧图节点，出现错框/空框
+        setGraphGroups(parsedGroups ?? [])
         if (degraded) notifyLayoutDegraded(degraded)
         // 与当前画布 diff：后台（CLI/API）更新带来的新增节点逐个延迟挂载，
         // 配合节点组件的入场弹簧动画形成依次出现的丝滑效果；
@@ -909,7 +957,18 @@ function WorkflowCanvasInner({
       staggeringRef.current = false
       staggerTimers.forEach(clearTimeout)
     }
-  }, [structKey, direction, resolvedNodeDefs, paramsEditable, handleNodeParamsChange, setNodes, setEdges])
+  }, [
+    structKey,
+    direction,
+    resolvedNodeDefs,
+    paramsEditable,
+    handleNodeParamsChange,
+    setNodes,
+    setEdges,
+    claimLayoutTicket,
+    commitLayoutTicket,
+    notifyLayoutDegraded,
+  ])
 
   // 参数写回（图结构不变）：只把新的 params / paramSources 合并进已有节点的 data，
   // 不重建节点、不动 position、不跑 ELK——手工拖好的布局不再被参数编辑冲掉，
@@ -980,6 +1039,9 @@ function WorkflowCanvasInner({
     // 收缩/展开是 300ms 的 CSS 过渡，ResizeObserver 期间会上报一长串中间尺寸；
     // 防抖到尺寸稳定后再跑 ELK，避免中间态布局反复抢占最终布局
     const timer = setTimeout(() => {
+      // 领票时刻 = 真正发起布局的时刻（不是调度时刻）：防抖窗口内可能有更新的
+      // 图重建布局已经发起，票号顺序必须反映真实的请求先后
+      const ticket = claimLayoutTicket()
       autoLayout(nodesRef.current, edgesRef.current, { direction, groups: graphGroupsRef.current })
         .then(({ nodes: layoutedNodes, edges: layoutedEdges, degraded }) => {
           if (cancelled) return
@@ -989,6 +1051,11 @@ function WorkflowCanvasInner({
             console.warn('Measured-size relayout degraded:', degraded)
             layoutKeyRef.current = ''
             notifyLayoutDegraded(degraded)
+            return
+          }
+          // 过期结果不得写回：这条重排在飞期间可能已有更新的布局落地
+          if (!commitLayoutTicket(ticket)) {
+            console.warn('[canvas] dropping stale measured relayout (superseded by a newer layout)')
             return
           }
           layoutKeyRef.current = measuredSizeKey
@@ -1006,7 +1073,7 @@ function WorkflowCanvasInner({
       cancelled = true
       clearTimeout(timer)
     }
-  }, [measuredSizeKey, direction, layoutEpoch, setNodes, setEdges, notifyLayoutDegraded])
+  }, [measuredSizeKey, direction, layoutEpoch, setNodes, setEdges, notifyLayoutDegraded, claimLayoutTicket, commitLayoutTicket])
 
   // 实时同步执行状态：空状态表（退出回放态/新执行开始）时全量复位为 idle，
   // 不能 early-return，否则上一轮的着色会残留在节点上

@@ -428,6 +428,317 @@ export function estimateLayout(
   }
 }
 
+/* ------------------------------------------------------------------------- *
+ * ELK 结果的紧凑化（perf P-5）
+ *
+ * 事故背景（E2E round4 / exec 2160）：59 节点 / 10 个 subgraph 的图，ELK 成功
+ * 路径给出 **20626×6309** 的包围盒——1440×800 视口首屏只能缩到 zoom≈0.044，
+ * 文字完全不可读。上一批只把「超时降级路径」做了紧凑化（分组分块 + 单行跨度
+ * 超限折行，2380×660），ELK 成功路径没有等效收敛：layered 布局天然把长链铺成
+ * 一条超长带（同一个 pipeline 的一层就是一根 20000px 的柱子）。
+ *
+ * 这里对 ELK 结果做与降级路径同构的「分组分块 + 层内折行」收敛：
+ *  - 一个 subgraph（或未分组节点集合）是一块，**块内保留 ELK 算出的相对位置**
+ *    （层顺序、层内顺序都是 ELK 交叉优化的结果，只折不改序）；
+ *  - 块内沿主轴（LR=列 / TB=行）把 ELK 的层折成多行/多列，使单块接近目标纵横比；
+ *  - 块与块按「带」（shelf）排布，行宽按目标纵横比择优——分组包围盒因此不会重叠。
+ *
+ * 代价：ELK 的正交连线路由（routePoints）失效，紧凑化后一律回退贝塞尔曲线
+ * （节点被移动过，旧路由点会把连线画到错误位置，必须丢弃）。
+ * ------------------------------------------------------------------------- */
+
+/** 触发紧凑化的跨度（px）：ELK 结果任一方向超过它就要重排 */
+export const COMPACT_LAYOUT_TRIGGER_SPAN = 6000
+/** 触发紧凑化的纵横比（长带）：配合 COMPACT_LAYOUT_TRIGGER_MIN_NODES 生效 */
+export const COMPACT_LAYOUT_TRIGGER_ASPECT = 6
+/** 纵横比判定所需的最小节点数：小图保留「一条龙」的直觉形态，不折行 */
+export const COMPACT_LAYOUT_TRIGGER_MIN_NODES = 20
+/** 紧凑化目标纵横比（≈1440×800 视口） */
+export const COMPACT_LAYOUT_TARGET_ASPECT = 1.8
+/** 紧凑化结果的跨度上限（宽/高；单节点或单分组本身更宽时允许突破） */
+export const COMPACT_LAYOUT_MAX_SPAN = 6000
+/** 块间距：必须大于 GroupFrames 的两侧内边距(32×2) + 标题高度(40)，否则分组框相撞 */
+export const COMPACT_LAYOUT_BLOCK_GAP = 120
+/** 折行时块内尝试的目标纵横比候选（择优，不是硬约束） */
+const COMPACT_BLOCK_ASPECT_CANDIDATES = [1, 1.5, 2.2, 3.2, 4.6] as const
+
+/** 是否需要对 ELK 结果做紧凑化收敛 */
+export function needsCompaction(width: number, height: number, nodeCount: number): boolean {
+  if (!(width > 0) || !(height > 0)) return false
+  if (width > COMPACT_LAYOUT_TRIGGER_SPAN || height > COMPACT_LAYOUT_TRIGGER_SPAN) return true
+  const aspect = width / height
+  const band =
+    aspect > COMPACT_LAYOUT_TRIGGER_ASPECT || aspect < 1 / COMPACT_LAYOUT_TRIGGER_ASPECT
+  return band && nodeCount >= COMPACT_LAYOUT_TRIGGER_MIN_NODES && Math.max(width, height) > 2400
+}
+
+/** 块的局部排布结果：`local` 以块左上角为原点，`width/height` 是块的包围盒 */
+interface BlockRect {
+  ids: string[]
+  local: Map<string, { x: number; y: number }>
+  width: number
+  height: number
+}
+
+/** 把一组节点的绝对坐标归一化成块局部坐标 */
+function blockFromPositions(
+  ids: string[],
+  absPos: Map<string, { x: number; y: number }>,
+  sizeById: Map<string, Size>,
+): BlockRect {
+  let minX = Infinity
+  let minY = Infinity
+  for (const id of ids) {
+    const p = absPos.get(id)
+    if (!p) continue
+    minX = Math.min(minX, p.x)
+    minY = Math.min(minY, p.y)
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return { ids, local: new Map(), width: 0, height: 0 }
+  }
+
+  const local = new Map<string, { x: number; y: number }>()
+  let maxX = 0
+  let maxY = 0
+  for (const id of ids) {
+    const p = absPos.get(id)
+    if (!p) continue
+    const x = p.x - minX
+    const y = p.y - minY
+    const size = sizeById.get(id) ?? { width: NODE_WIDTH, height: NODE_HEIGHT }
+    local.set(id, { x, y })
+    maxX = Math.max(maxX, x + size.width)
+    maxY = Math.max(maxY, y + size.height)
+  }
+  return { ids: [...local.keys()], local, width: maxX, height: maxY }
+}
+
+/**
+ * 块内折行：沿主轴把 ELK 的「层」折成多行（LR）/ 多列（TB）。
+ *
+ * 只做重排不做重分层：同一层的节点仍是同一批、层内顺序（ELK 交叉优化的结果）
+ * 与层的先后顺序都保持不变；层本身若在交叉轴上过长（一层里横向排了十几张卡片），
+ * 该层会被切成多个连续的子列/子行，仍然紧挨着排。
+ *
+ * @param targetAspect 目标块纵横比（主轴尺寸 / 交叉轴尺寸）
+ */
+function foldBlock(
+  block: BlockRect,
+  sizeById: Map<string, Size>,
+  direction: 'TB' | 'LR',
+  targetAspect: number,
+  spanCap: Size,
+): BlockRect {
+  // 两个及以下的块不值得折行（折了反而破坏连线直观性）
+  if (block.ids.length <= 2) return block
+  const lr = direction === 'LR'
+  const mainOf = (s: Size) => (lr ? s.width : s.height)
+  const crossOf = (s: Size) => (lr ? s.height : s.width)
+  const gap = DEGRADED_NODE_SEP
+
+  // 1) 按主轴坐标聚类成「车道」= ELK 的层（同层节点主轴坐标一致，8px 容差防抖）
+  const lanes = new Map<number, string[]>()
+  for (const id of block.ids) {
+    const p = block.local.get(id)
+    if (!p) continue
+    const key = Math.round((lr ? p.x : p.y) / 8)
+    const bucket = lanes.get(key)
+    if (bucket) bucket.push(id)
+    else lanes.set(key, [id])
+  }
+  const orderedLanes = [...lanes.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, ids]) =>
+      ids.sort((a, b) => {
+        const pa = block.local.get(a)!
+        const pb = block.local.get(b)!
+        const primary = lr ? pa.y - pb.y : pa.x - pb.x
+        return primary || pa.x - pb.x || pa.y - pb.y
+      }),
+    )
+
+  // 2) 目标尺寸：按块的「节点面积」折算目标主轴/交叉轴预算
+  let area = 0
+  let widestMain = 0
+  let widestCross = 0
+  for (const id of block.ids) {
+    const size = sizeById.get(id)
+    if (!size) continue
+    area += (mainOf(size) + gap) * (crossOf(size) + gap)
+    widestMain = Math.max(widestMain, mainOf(size))
+    widestCross = Math.max(widestCross, crossOf(size))
+  }
+  const aspect = Math.max(0.2, targetAspect)
+  // 预算一律夹在跨度上限内：否则单块就能长过 6000，块间排布再优也收不回来
+  const capMain = lr ? spanCap.width : spanCap.height
+  const capCross = lr ? spanCap.height : spanCap.width
+  const budgetMain = Math.min(capMain, Math.max(widestMain, Math.sqrt(area * aspect)))
+  const budgetCross = Math.min(capCross, Math.max(widestCross, area / Math.max(budgetMain, 1)))
+
+  // 3) 车道 → 单元：车道在交叉轴过长时切成多个连续单元（层内折行）
+  const cells: { ids: string[]; main: number; cross: number }[] = []
+  for (const laneIds of orderedLanes) {
+    let chunk: string[] = []
+    let chunkMain = 0
+    let chunkCross = 0
+    const flush = () => {
+      if (chunk.length === 0) return
+      cells.push({ ids: chunk, main: chunkMain, cross: chunkCross })
+      chunk = []
+      chunkMain = 0
+      chunkCross = 0
+    }
+    for (const id of laneIds) {
+      const size = sizeById.get(id)
+      if (!size) continue
+      const cross = crossOf(size)
+      if (chunk.length > 0 && chunkCross + gap + cross > budgetCross) flush()
+      chunkCross = chunk.length === 0 ? cross : chunkCross + gap + cross
+      chunkMain = Math.max(chunkMain, mainOf(size))
+      chunk.push(id)
+    }
+    flush()
+  }
+
+  // 4) 单元逐行铺开：主轴超预算就换行（新行在交叉轴方向推进）
+  const positions = new Map<string, { x: number; y: number }>()
+  let cursorMain = 0
+  let bandCross = 0
+  let bandCrossSize = 0
+  for (const cell of cells) {
+    if (cursorMain > 0 && cursorMain + gap + cell.main > budgetMain) {
+      bandCross += bandCrossSize + gap
+      cursorMain = 0
+      bandCrossSize = 0
+    }
+    let cross = 0
+    for (const id of cell.ids) {
+      const size = sizeById.get(id)
+      if (!size) continue
+      positions.set(id, lr ? { x: cursorMain, y: bandCross + cross } : { x: bandCross + cross, y: cursorMain })
+      cross += crossOf(size) + gap
+    }
+    cursorMain += cell.main + gap
+    bandCrossSize = Math.max(bandCrossSize, cell.cross)
+  }
+
+  let width = 0
+  let height = 0
+  for (const [id, p] of positions) {
+    const size = sizeById.get(id)
+    if (!size) continue
+    width = Math.max(width, p.x + size.width)
+    height = Math.max(height, p.y + size.height)
+  }
+  return { ids: [...positions.keys()], local: positions, width, height }
+}
+
+interface Packing {
+  offsets: { x: number; y: number }[]
+  width: number
+  height: number
+}
+
+/** 书架式排布：块按顺序铺进一行，行宽超限就换行 */
+function shelfPack(blocks: BlockRect[], rowWidth: number, gap: number): Packing {
+  const offsets: { x: number; y: number }[] = []
+  let x = 0
+  let y = 0
+  let rowHeight = 0
+  let width = 0
+  blocks.forEach((block) => {
+    if (x > 0 && x + block.width > rowWidth) {
+      y += rowHeight + gap
+      x = 0
+      rowHeight = 0
+    }
+    offsets.push({ x, y })
+    x += block.width + gap
+    width = Math.max(width, x - gap)
+    rowHeight = Math.max(rowHeight, block.height)
+  })
+  return { offsets, width, height: y + rowHeight }
+}
+
+/** 排布打分：纵横比偏离 + 超跨度惩罚（越小越好） */
+function packingScore(width: number, height: number, spanCap: Size): number {
+  const aspect = height > 0 ? width / height : 0
+  const ratio = Math.abs(Math.log(Math.max(aspect, 1e-3) / COMPACT_LAYOUT_TARGET_ASPECT))
+  const overshoot =
+    Math.max(0, width - spanCap.width) / Math.max(spanCap.width, 1) +
+    Math.max(0, height - spanCap.height) / Math.max(spanCap.height, 1)
+  return ratio + overshoot * 4
+}
+
+/** 行宽候选搜索：选最接近目标纵横比的行宽 */
+function chooseRowWidth(blocks: BlockRect[], gap: number, spanCap: Size): number {
+  const widths = blocks.map((b) => b.width)
+  const lo = Math.max(1, ...widths)
+  const total = widths.reduce((sum, w) => sum + w, 0) + gap * Math.max(0, blocks.length - 1)
+  const hi = Math.max(lo, Math.min(total, spanCap.width))
+  let best = { score: Infinity, width: lo }
+  for (let i = 0; i <= 24; i++) {
+    const width = lo + ((hi - lo) * i) / 24
+    const packed = shelfPack(blocks, width, gap)
+    const score = packingScore(packed.width, packed.height, spanCap)
+    if (score < best.score) best = { score, width }
+  }
+  return best.width
+}
+
+/**
+ * 把 ELK 的绝对坐标收敛成紧凑矩形：分组分块 + 块内折行 + 块间书架排布。
+ *
+ * @param nodes 参与布局的业务节点（不含起止虚拟节点）
+ * @param groups 有效分组（成员已按「首个声明组」过滤）
+ * @param elkPositions ELK 输出的绝对坐标
+ */
+export function compactElkPositions(
+  nodes: Node[],
+  groups: ParsedGroup[],
+  elkPositions: Map<string, { x: number; y: number }>,
+  direction: 'TB' | 'LR',
+  sizeOf: (node: Node) => Size,
+  spanCap: Size = { width: COMPACT_LAYOUT_MAX_SPAN, height: COMPACT_LAYOUT_MAX_SPAN },
+): Map<string, { x: number; y: number }> {
+  const sizeById = new Map(nodes.map((n) => [n.id, sizeOf(n)]))
+  const nodeIds = new Set(nodes.map((n) => n.id))
+
+  // 分块：一个节点只归入首个包含它的组（与 ELK compound 分支同一口径）
+  const baseBlocks: BlockRect[] = []
+  const claimed = new Set<string>()
+  for (const group of groups) {
+    const ids = group.nodeIds.filter((id) => nodeIds.has(id) && !claimed.has(id))
+    for (const id of ids) claimed.add(id)
+    if (ids.length > 0) baseBlocks.push(blockFromPositions(ids, elkPositions, sizeById))
+  }
+  const rest = nodes.map((n) => n.id).filter((id) => !claimed.has(id))
+  if (rest.length > 0) baseBlocks.push(blockFromPositions(rest, elkPositions, sizeById))
+  if (baseBlocks.length === 0) return new Map()
+
+  // 块内目标纵横比择优（折叠力度不同，最终整图纵横比不同）
+  let best: { blocks: BlockRect[]; packing: Packing; score: number } | null = null
+  for (const blockAspect of COMPACT_BLOCK_ASPECT_CANDIDATES) {
+    const folded = baseBlocks.map((block) =>
+      foldBlock(block, sizeById, direction, blockAspect, spanCap),
+    )
+    const rowWidth = chooseRowWidth(folded, COMPACT_LAYOUT_BLOCK_GAP, spanCap)
+    const packing = shelfPack(folded, rowWidth, COMPACT_LAYOUT_BLOCK_GAP)
+    const score = packingScore(packing.width, packing.height, spanCap)
+    if (!best || score < best.score) best = { blocks: folded, packing, score }
+  }
+
+  const positions = new Map<string, { x: number; y: number }>()
+  best!.blocks.forEach((block, index) => {
+    const offset = best!.packing.offsets[index] ?? { x: 0, y: 0 }
+    for (const [id, local] of block.local) {
+      positions.set(id, { x: Math.round(offset.x + local.x), y: Math.round(offset.y + local.y) })
+    }
+  })
+  return positions
+}
+
 async function layoutWithElk(
   nodes: Node[],
   edges: Edge[],
@@ -460,11 +771,10 @@ async function layoutWithElk(
     ? edges.filter((e) => !isTerminal(e.source) && !isTerminal(e.target))
     : edges
 
-  // 按 id 建索引，避免 leafOf 里对每个节点做一次线性查找（O(N²) → O(N)）
-  const nodeById = new Map(flowNodes.map((n) => [n.id, n]))
+  // 节点尺寸只算一次：ELK 输入、紧凑化包围盒、重复检查都复用它
+  const sizeById = new Map(flowNodes.map((n) => [n.id, effectiveNodeSize(n)]))
   const leafOf = (id: string): ElkNode => {
-    const node = nodeById.get(id)
-    const size = node ? effectiveNodeSize(node) : { width: NODE_WIDTH, height: NODE_HEIGHT }
+    const size = sizeById.get(id) ?? { width: NODE_WIDTH, height: NODE_HEIGHT }
     return { id, width: size.width, height: size.height }
   }
 
@@ -521,7 +831,7 @@ async function layoutWithElk(
   // 超时护栏（P-4）：worker 挂起时不能让画布永久等下去
   const layouted = await withTimeout(elk.layout(graph), timeoutMs)
 
-  const layoutedNodesById = new Map<string, ElkNode>()
+  let layoutedNodesById = new Map<string, ElkNode>()
   const flatten = (children: ElkNode[] | undefined, offsetX: number, offsetY: number) => {
     for (const child of children ?? []) {
       const absX = offsetX + (child.x ?? 0)
@@ -536,10 +846,67 @@ async function layoutWithElk(
   flatten(layouted.children, 0, 0)
   const layoutedEdgesById = new Map((layouted.edges ?? []).map((edge) => [edge.id, edge]))
 
+  // ELK 成功路径的紧凑化（perf P-5）：layered 布局遇到长链会铺成一条超长带
+  //（59 节点/10 分组实测 20626×6309，首屏 zoom≈0.044，文字不可读）。
+  // 超限时按「分组分块 + 块内折行 + 块间书架排布」收敛，节点被移动后旧的正交
+  // 路由点必然失效，紧凑化后一律丢弃 routePoints 走贝塞尔曲线。
+  const compactInput = flowNodes.filter((n) => !isTerminal(n.id))
+  const elkBounds = (() => {
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    for (const [id, node] of layoutedNodesById) {
+      if (isTerminal(id)) continue
+      const size = sizeById.get(id) ?? { width: NODE_WIDTH, height: NODE_HEIGHT }
+      const x = node.x ?? 0
+      const y = node.y ?? 0
+      minX = Math.min(minX, x)
+      minY = Math.min(minY, y)
+      maxX = Math.max(maxX, x + size.width)
+      maxY = Math.max(maxY, y + size.height)
+    }
+    if (!Number.isFinite(minX)) return { width: 0, height: 0 }
+    return { width: maxX - minX, height: maxY - minY }
+  })()
+  const compacted = needsCompaction(elkBounds.width, elkBounds.height, compactInput.length)
+  if (compacted) {
+    const elkPositions = new Map<string, { x: number; y: number }>()
+    for (const node of compactInput) {
+      const laid = layoutedNodesById.get(node.id)
+      if (laid) elkPositions.set(node.id, { x: laid.x ?? 0, y: laid.y ?? 0 })
+    }
+    // 起止虚拟节点钉在内容两端（各占一格 + 一段 rank 间距），预留它们的跨度，
+    // 保证「含起止节点」的最终包围盒也不超过上限
+    const pinnedCount = nodes.filter((n) => isTerminal(n.id)).length
+    const reserve = pinnedCount > 0 ? 2 * (NODE_WIDTH + RANK_SEP) : 0
+    const spanCap = {
+      width: COMPACT_LAYOUT_MAX_SPAN - (direction === 'LR' ? reserve : 0),
+      height: COMPACT_LAYOUT_MAX_SPAN - (direction === 'TB' ? reserve : 0),
+    }
+    const compactPositions = compactElkPositions(
+      compactInput,
+      validGroups,
+      elkPositions,
+      direction,
+      effectiveNodeSize,
+      spanCap,
+    )
+    const next = new Map<string, ElkNode>()
+    for (const [id, position] of compactPositions) {
+      const size = sizeById.get(id) ?? { width: NODE_WIDTH, height: NODE_HEIGHT }
+      next.set(id, { id, x: position.x, y: position.y, width: size.width, height: size.height })
+    }
+    // 紧凑化后起止节点必须重新钉位（它们不参与分块）
+    layoutedNodesById = next
+  }
+
   // 起止节点钉位：__start__ 钉在图入口端（LR=最左列 / TB=最上行），
   // __end__ 钉在出口端，副轴对齐其邻居节点的平均中心，保证 [*] 永远在两端
+  // 紧凑化后起止节点不在 layoutedNodesById 里，必须走钉位逻辑（否则回退 {0,0}）
+  const pinnedTerminals = compacted ? nodes.filter((n) => isTerminal(n.id)) : terminalNodes
   const terminalPositions = new Map<string, { x: number; y: number }>()
-  if (terminalNodes.length > 0 && layoutedNodesById.size > 0) {
+  if (pinnedTerminals.length > 0 && layoutedNodesById.size > 0) {
     let minX = Infinity
     let minY = Infinity
     let maxX = -Infinity
@@ -565,7 +932,7 @@ async function layoutWithElk(
         cy: centers.reduce((s, c) => s + c.cy, 0) / centers.length,
       }
     }
-    for (const t of terminalNodes) {
+    for (const t of pinnedTerminals) {
       const size = effectiveNodeSize(t)
       const center = neighborCenter(t.id)
       let position: { x: number; y: number }
@@ -616,6 +983,8 @@ async function layoutWithElk(
   const layoutedEdges = edges.map((edge) => {
     const data = { ...(edge.data ?? {}) } as Record<string, unknown>
     delete data.routePoints
+    // 紧凑化移动过节点：ELK 的路由点已失效，直接回退贝塞尔曲线
+    if (compacted) return { ...edge, data }
 
     const points = layoutedEdgesById.get(edge.id)
       ? routePoints(layoutedEdgesById.get(edge.id)!)
