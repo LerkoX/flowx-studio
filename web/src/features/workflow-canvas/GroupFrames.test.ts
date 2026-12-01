@@ -307,3 +307,69 @@ describe('frameLayout（缩放到极小时的视觉留白）', () => {
     }
   })
 })
+
+// 端到端：mermaidParser 的成员归属 → GroupFrames 包围盒。
+// 回归背景（exec 2179 / workflow 362）：组内只有裸节点行、没有边的分组
+// 「批次② 合并（各回各仓）」只画出 51×61 px 的小框，MergeB 掉出分组。
+describe('分组框 × parser 成员归属（组内裸节点）', () => {
+  const yamlOf = (graph: string) =>
+    `Name: demo\nGraph: |\n${graph
+      .split('\n')
+      .map((l) => `  ${l}`)
+      .join('\n')}\n`
+
+  it('组内只有裸节点行（无边）时，框包住全部成员', async () => {
+    const { parseWorkflowGraph } = await import('@/utils/mermaidParser')
+    const { groups } = await parseWorkflowGraph(
+      yamlOf(`
+flowchart LR
+  [*] --> WTA
+  subgraph G3["批次② 合并（各回各仓）"]
+    MergeA
+    MergeB
+  end
+  WTA --> MergeA
+  WTA --> MergeB
+  MergeA --> Save
+  MergeB --> Save
+  Save --> [*]
+`),
+    )
+    const g3 = groups!.find((g) => g.id === 'G3')!
+    expect([...g3.nodeIds].sort()).toEqual(['MergeA', 'MergeB'])
+
+    // 竖向堆叠（组内无边的真实排布：由外部边决定）
+    const nodes = [
+      node('MergeA', 0, 0, { measured: { width: 320, height: 420 } }),
+      node('MergeB', 0, 560, { measured: { width: 320, height: 420 } }),
+      node('WTA', 900, 0, { measured: { width: 320, height: 420 } }),
+    ]
+    const rects = syncNodeRects(null, nodes)
+    const frame = computeGroupFrames(rects, groups!).find((f) => f.id === 'G3')!
+
+    // 每个成员都被框住（含四角）
+    for (const r of rects.filter((r) => g3.nodeIds.includes(r.id))) expectContains(frame, r)
+    // 非成员不参与包围盒
+    expect(frame.x).toBe(0 - FRAME_PAD)
+    expect(frame.w).toBe(320 + FRAME_PAD * 2)
+    expect(frame.h).toBe(560 + 420 + FRAME_PAD * 2 + FRAME_TITLE_H)
+  })
+
+  it('同一节点出现在两个组时只进第一个组的框', () => {
+    const nodes = [
+      node('A', 0, 0, { measured: { width: 200, height: 100 } }),
+      node('Shared', 400, 0, { measured: { width: 200, height: 100 } }),
+      node('B', 400, 400, { measured: { width: 200, height: 100 } }),
+    ]
+    const rects = syncNodeRects(null, nodes)
+    const frames = computeGroupFrames(rects, [
+      { id: 'G1', title: '第一组', nodeIds: ['A', 'Shared'] },
+      { id: 'G2', title: '第二组', nodeIds: ['Shared', 'B'] },
+    ])
+    expect(frames).toHaveLength(2)
+    // 第一组框住 Shared（x 到 600），第二组只剩 B（x 从 400 起，不含 Shared 的 600 右边界）
+    expect(frames[0].x + frames[0].w).toBe(400 + 200 + FRAME_PAD)
+    expect(frames[1].x).toBe(400 - FRAME_PAD)
+    expect(frames[1].y).toBe(400 - FRAME_PAD - FRAME_TITLE_H)
+  })
+})

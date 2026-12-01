@@ -27,6 +27,131 @@ export interface ParsedGroup {
   nodeIds: string[]
 }
 
+/** 文本扫描出的 subgraph 块（不依赖 mermaid 的分组记账） */
+export interface ScannedSubgraph {
+  /** 显式声明的组 ID（`subgraph G3["标题"]` 的 G3）；自动 ID 形式下为 undefined */
+  id?: string
+  /** 组标题（已去引号）；无标题时缺省 */
+  title?: string
+  /** 块内出现过的节点 ID（含嵌套子组内的成员，按出现顺序、块内已去重） */
+  nodeIds: string[]
+}
+
+// flowchart 语句里的连线符号（`-->` / `--x` / `-.->` / `==>` / `---` / `~~~` 等）
+const FLOW_ARROW_RE = /\s*(?:<-->|<==>|--+[>ox]|==+[>ox]?|-\.+[>ox]?|~{3,}|--+)\s*/g
+
+// 节点 ID 的起始字符集：遇到 shape 语法（[ ( { < ` 等）或修饰符（::: & @ 引号）即截断
+const NODE_TOKEN_RE = /^[^\s[\](){}<>|&;:,"'@~*\\]+/
+
+// 非节点声明的语句（样式/分类/交互/方向等指令行整行跳过）
+const DIRECTIVE_RE = /^(?:style|classDef|class|linkStyle|click|accTitle|accDescr|direction)\b/
+
+const SUBGRAPH_HEADER_RE = /^subgraph\b\s*(.*)$/
+const SUBGRAPH_END_RE = /^end\b/
+
+/** 去引号 + 去方括号（`["标题"]` → `标题`） */
+function cleanSubgraphTitle(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\[/, '')
+    .replace(/\]$/, '')
+    .trim()
+    .replace(/^"|"$/g, '')
+    .replace(/^'|'$/g, '')
+    .trim()
+}
+
+/**
+ * 解析 subgraph 头：`subgraph G3["标题"]` / `subgraph G3 [标题]` / `subgraph "标题"` / `subgraph G3`。
+ * 只把「紧跟 `[` 的第一个 token」当 ID，多词无 ID 的标题不会被误判成节点 ID。
+ */
+function parseSubgraphHeader(rest: string): { id?: string; title?: string } {
+  const body = rest.trim()
+  if (!body) return {}
+  if (body.startsWith('"') || body.startsWith("'")) {
+    return { title: cleanSubgraphTitle(body) || undefined }
+  }
+  const bracket = body.indexOf('[')
+  if (bracket > 0) {
+    const id = body.slice(0, bracket).trim()
+    const title = cleanSubgraphTitle(body.slice(bracket))
+    return { id: id || undefined, title: title || id || undefined }
+  }
+  if (!/\s/.test(body)) return { id: body, title: body }
+  return { title: cleanSubgraphTitle(body) || undefined }
+}
+
+/** 从一条 flowchart 语句里取出所有节点 ID（边端点 + 裸节点声明，含 `A & B` 语法） */
+function collectStatementNodeIds(text: string): string[] {
+  const out: string[] = []
+  // 先剥掉 shape 里的文本（A[标签] / A(圆角) / A{判定} / A[[库]] / A{{六边}}），
+  // 标签内容可能含箭头、空格甚至 [*]，不能参与切分（顺手也去掉了 [*] 占位）
+  const cleaned = text.replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, ' ')
+  for (const segment of cleaned.split(FLOW_ARROW_RE)) {
+    // 剥离 `-->|label|` 的管道标签（标签里可能含空格/中文）
+    const noLabel = segment.replace(/^\s*\|[^|]*\|\s*/, '')
+    for (const piece of noLabel.split('&')) {
+      const m = NODE_TOKEN_RE.exec(piece.trim())
+      if (m) out.push(m[0])
+    }
+  }
+  return out
+}
+
+/**
+ * 文本扫描 flowchart 的 subgraph 块成员。
+ *
+ * 为什么不直接信 mermaid 的 `db.getSubGraphs()[].nodes`：那是解析器内部的记账结果，
+ * 只保证「边端点」入册；**块内单独出现的裸节点行**（`subgraph G3\n  MergeA\nend`）
+ * 在不同 mermaid 版本里的入册行为并不一致，一旦漏记，该节点就会掉出分组
+ * （画布上表现为「分组框只包住 1 个节点、其余成员不属于任何分组」）。
+ * 这里按源码文本独立扫一遍，与 mermaid 的结果取并集，保证「组内出现过的节点
+ * 都属于该组」不随解析器实现漂移。
+ *
+ * 语义：
+ * - 裸节点行、边端点、`A & B` 组合写法都算成员；
+ * - 嵌套子组的成员同时计入父组（父组框自然包住整棵子树）；
+ * - `[*]` 占位符、`style`/`class`/`direction` 等指令行不算节点；
+ * - 只做「出现即成员」，实不存在的 ID 由调用方按真实顶点表过滤。
+ */
+export function scanSubgraphMembers(graph: string): ScannedSubgraph[] {
+  const blocks: ScannedSubgraph[] = []
+  // 打开中的 subgraph 栈：[块, 块内已收集的 ID 集合]
+  const stack: Array<{ block: ScannedSubgraph; seen: Set<string> }> = []
+
+  for (const rawLine of graph.split('\n')) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('%%')) continue
+
+    const header = SUBGRAPH_HEADER_RE.exec(line)
+    if (header) {
+      const { id, title } = parseSubgraphHeader(header[1])
+      const block: ScannedSubgraph = { id, title, nodeIds: [] }
+      blocks.push(block)
+      stack.push({ block, seen: new Set<string>() })
+      continue
+    }
+
+    if (SUBGRAPH_END_RE.test(line)) {
+      stack.pop()
+      continue
+    }
+
+    if (DIRECTIVE_RE.test(line)) continue
+
+    // 一行里出现的节点计入**当前栈上所有**未闭合的组（嵌套成员归属父组）
+    for (const id of collectStatementNodeIds(line)) {
+      for (const frame of stack) {
+        if (frame.seen.has(id)) continue
+        frame.seen.add(id)
+        frame.block.nodeIds.push(id)
+      }
+    }
+  }
+
+  return blocks
+}
+
 // mermaid 体积较大（~600KB），动态导入按需加载，避免拖慢首屏
 let mermaidInstance: typeof mermaidType | null = null
 
@@ -160,14 +285,62 @@ async function parseFlowchart(graph: string): Promise<ParsedGraph> {
   }
   if (end) nodes.push(end)
 
-  // subgraph 成员关系（nodes 数组可能混入嵌套子组 ID，过滤只留真实节点）
-  const groups: ParsedGroup[] = subGraphs
-    .map((g) => ({
+  // subgraph 成员关系：mermaid 只保证「边端点」入册（节点数组里还会混入嵌套子组 ID），
+  // 裸节点行可能漏记 → 与文本扫描结果取并集（见 scanSubgraphMembers）
+  const scanned = scanSubgraphMembers(graph)
+  const scannedById = new Map<string, ScannedSubgraph>()
+  const scannedByTitle = new Map<string, ScannedSubgraph>()
+  for (const block of scanned) {
+    if (block.id) scannedById.set(block.id, block)
+    if (block.title) scannedByTitle.set(block.title, block)
+  }
+  const blockOf = (g: { id: string; title?: string }): ScannedSubgraph | undefined => {
+    const byId = scannedById.get(g.id)
+    if (byId) return byId
+    const title = cleanSubgraphTitle(g.title || '')
+    return title ? scannedByTitle.get(title) : undefined
+  }
+
+  // 分组顺序 = 图里**声明顺序**（不是 mermaid 的嵌套后序）：
+  // ① 嵌套时父组先于子组，父组才能先认领整棵子树的成员——否则父组就只剩
+  //    自己直属的节点，父组框包不住子树（而 mermaid 返回的数组是子组在前）；
+  // ② 调色板按声明顺序配色，不受嵌套层级影响。
+  const declarationIndex = new Map<ScannedSubgraph, number>()
+  scanned.forEach((block, idx) => declarationIndex.set(block, idx))
+  const ordered = subGraphs
+    .map((g, idx) => ({ g, idx, block: blockOf(g) }))
+    .sort((a, b) => {
+      const ai = a.block ? declarationIndex.get(a.block)! : Number.MAX_SAFE_INTEGER
+      const bi = b.block ? declarationIndex.get(b.block)! : Number.MAX_SAFE_INTEGER
+      return ai === bi ? a.idx - b.idx : ai - bi
+    })
+
+  const groups: ParsedGroup[] = []
+  for (const { g, block } of ordered) {
+    const extra = block?.nodeIds ?? []
+    const members: string[] = []
+    const seen = new Set<string>()
+    for (const nid of [...g.nodes, ...extra]) {
+      // 过滤：不存在的顶点、嵌套子组 ID、[*] 起止伪状态
+      if (!nodesMap.has(nid) || nid === '__start__' || nid === '__end__') continue
+      if (seen.has(nid)) continue
+      seen.add(nid)
+      members.push(nid)
+    }
+    if (members.length === 0) continue
+    groups.push({
       id: g.id,
-      title: (g.title || g.id).replace(/^"|"$/g, ''),
-      nodeIds: g.nodes.filter((nid) => nodesMap.has(nid) && nid !== '__start__' && nid !== '__end__'),
-    }))
-    .filter((g) => g.nodeIds.length > 0)
+      title: cleanSubgraphTitle(g.title || '') || g.id,
+      nodeIds: members,
+    })
+  }
+
+  // 同一节点只归属首个出现它的分组（与 AutoLayout / GroupFrames 的归属口径一致，
+  // 在这里先收敛一次，避免下游三处各自去重、口径漂移）
+  const claimed = new Set<string>()
+  for (const g of groups) {
+    g.nodeIds = g.nodeIds.filter((id) => (claimed.has(id) ? false : (claimed.add(id), true)))
+  }
 
   return { nodes, edges, groups: groups.length > 0 ? groups : undefined }
 }

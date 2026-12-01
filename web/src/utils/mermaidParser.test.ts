@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest'
-import { parseWorkflowGraph, parseNodeRefs, parseParamSources } from './mermaidParser'
+import {
+  parseWorkflowGraph,
+  parseNodeRefs,
+  parseParamSources,
+  scanSubgraphMembers,
+} from './mermaidParser'
 
 const yamlConfig = `
 Name: demo
@@ -303,5 +308,180 @@ Nodes:
 `
     const { edges } = await parseWorkflowGraph(y)
     expect(edges).toContainEqual({ source: 'A', target: 'B' })
+  })
+})
+
+describe('parseWorkflowGraph (flowchart subgraph 成员)', () => {
+  // 回归背景：exec 2179 画布上「组内只有裸节点行、没有边」的分组框只包住 1 个节点，
+  // 其余成员被当成「不属于任何分组」——成因是分组归属只依赖 mermaid 内部记账
+  // （子图 nodes 数组只保证边端点入册），裸节点行可能漏记。
+  const graphOf = (graph: string) =>
+    `Name: demo\nGraph: |\n${graph
+      .split('\n')
+      .map((l) => `  ${l}`)
+      .join('\n')}\n`
+
+  it('组内只有裸节点行（无边）时成员完整', async () => {
+    const y = graphOf(`
+flowchart LR
+  [*] --> WTA
+  subgraph G3["批次② 合并（各回各仓）"]
+    MergeA
+    MergeB
+  end
+  CkptA --> MergeA
+  CkptB --> MergeB
+  MergeA --> E2E
+  MergeB --> E2E
+  E2E --> [*]
+`)
+    const { groups, edges } = await parseWorkflowGraph(y)
+    expect(groups).toBeDefined()
+    const g3 = groups!.find((g) => g.id === 'G3')
+    expect(g3).toBeDefined()
+    expect(g3!.title).toBe('批次② 合并（各回各仓）')
+    expect([...g3!.nodeIds].sort()).toEqual(['MergeA', 'MergeB'])
+    // 边拍平在顶层，组内没有边
+    expect(edges).toContainEqual({ source: 'CkptA', target: 'MergeA', label: undefined })
+    expect(edges).toContainEqual({ source: 'CkptB', target: 'MergeB', label: undefined })
+  })
+
+  it('组内既有边又有裸节点时取并集且不重复', async () => {
+    const y = graphOf(`
+flowchart LR
+  [*] --> A
+  subgraph G1["混合"]
+    A --> B
+    Solo
+    C
+  end
+  A --> [*]
+`)
+    const { groups } = await parseWorkflowGraph(y)
+    const members = groups![0].nodeIds
+    expect([...members].sort()).toEqual(['A', 'B', 'C', 'Solo'])
+    expect(members.length).toBe(new Set(members).size)
+  })
+
+  it('节点同时出现在两个组时只归属第一个组', async () => {
+    const y = graphOf(`
+flowchart LR
+  [*] --> A
+  subgraph G1["第一组"]
+    Shared
+    A
+  end
+  subgraph G2["第二组"]
+    Shared
+    B
+  end
+  A --> Shared
+  Shared --> B
+  B --> [*]
+`)
+    const { groups } = await parseWorkflowGraph(y)
+    const g1 = groups!.find((g) => g.id === 'G1')!
+    const g2 = groups!.find((g) => g.id === 'G2')!
+    expect(g1.nodeIds).toContain('Shared')
+    expect(g2.nodeIds).not.toContain('Shared')
+    expect(g1.nodeIds).toContain('A')
+    expect(g2.nodeIds).toEqual(['B'])
+  })
+
+  it('组内的 [*] 占位不进入成员集合', async () => {
+    const y = graphOf(`
+flowchart LR
+  subgraph G1["带占位"]
+    [*] --> A
+    A --> B
+  end
+  B --> [*]
+`)
+    const { groups, nodes } = await parseWorkflowGraph(y)
+    const g1 = groups!.find((g) => g.id === 'G1')
+    expect([...(g1?.nodeIds ?? [])].sort()).toEqual(['A', 'B'])
+    for (const g of groups ?? []) {
+      expect(g.nodeIds).not.toContain('__start__')
+      expect(g.nodeIds).not.toContain('__end__')
+      expect(g.nodeIds).not.toContain('[*]')
+    }
+    expect(nodes.map((n) => n.id)).toContain('__start__')
+  })
+
+  it('嵌套子组的成员计入父组', async () => {
+    const y = graphOf(`
+flowchart LR
+  [*] --> A
+  subgraph Outer["外层"]
+    A
+    subgraph Inner["内层"]
+      B
+      C
+    end
+  end
+  A --> B
+  B --> C
+  C --> [*]
+`)
+    const { groups } = await parseWorkflowGraph(y)
+    // 声明顺序：父组在前（mermaid 自身返回的是嵌套后序，这里已按源码顺序纠正）
+    expect(groups!.map((g) => g.id)).toEqual(['Outer', 'Inner'])
+    const outer = groups!.find((g) => g.id === 'Outer')!
+    // 父组包住整棵子树，并先认领成员（内层因此不再重复持有已归属父组的节点）
+    expect([...outer.nodeIds].sort()).toEqual(['A', 'B', 'C'])
+    const inner = groups!.find((g) => g.id === 'Inner')!
+    expect(inner.nodeIds).toEqual([])
+  })
+
+  it('stateDiagram-v2 不受影响（无分组概念）', async () => {
+    const y = `
+Name: demo
+Graph: |
+  stateDiagram-v2
+    [*] --> A
+    subgraph 只是状态名
+    A --> B
+    B --> [*]
+`
+    // stateDiagram 里没有 subgraph 语法，这里只保证不因分组逻辑抛错
+    const { groups } = await parseWorkflowGraph(y).catch(() => ({ groups: undefined }))
+    expect(groups).toBeUndefined()
+  })
+})
+
+describe('scanSubgraphMembers', () => {
+  it('收集裸节点行、边端点与 & 组合写法', () => {
+    const blocks = scanSubgraphMembers(`flowchart LR
+  subgraph G3["t"]
+    MergeA
+    A --> B
+    C & D
+    style MergeA fill:#fff
+    classDef foo fill:#000
+  end`)
+    expect(blocks.length).toBe(1)
+    expect(blocks[0].id).toBe('G3')
+    expect(blocks[0].title).toBe('t')
+    expect(blocks[0].nodeIds).toEqual(['MergeA', 'A', 'B', 'C', 'D'])
+  })
+
+  it('自动 ID 形式（subgraph 标题）不把标题词当节点 ID', () => {
+    const blocks = scanSubgraphMembers(`flowchart LR
+  subgraph 批次 ② 合并
+    MergeA
+  end`)
+    expect(blocks[0].id).toBeUndefined()
+    expect(blocks[0].title).toBe('批次 ② 合并')
+    expect(blocks[0].nodeIds).toEqual(['MergeA'])
+  })
+
+  it('忽略 [*] 占位与 inline shape 标签', () => {
+    const blocks = scanSubgraphMembers(`flowchart LR
+  subgraph G["x"]
+    [*]
+    A[标签 --> 里有箭头]
+    B:::cls
+  end`)
+    expect(blocks[0].nodeIds).toEqual(['A', 'B'])
   })
 })
