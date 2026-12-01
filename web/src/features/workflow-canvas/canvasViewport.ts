@@ -106,3 +106,158 @@ export function viewportForContent(
     zoom: clamped,
   }
 }
+
+/* ------------------------------------------------------------------------- *
+ * 重排后自动取景（perf P-C1）
+ *
+ * 事故背景（E2E round C / exec 2160 回放）：打开 59 节点 / 10 分组的大图，
+ * t≈2.5s 初始 fitView 完成（zoom 0.2052，全部可见）；t≈5s 实测尺寸重排落地，
+ * 内容包围盒高度 4102 → 13000，zoom 没有跟随——44/59 个节点被挤出视口，
+ * 用户看到「图突然变得巨大、大部分节点不见了」。
+ *
+ * 决策逻辑（shouldRefitAfterRelayout）收敛在这里做纯函数，画布组件只负责
+ * 采集输入（重排前后包围盒、视口参数、用户操作时间戳）与执行取景。
+ *
+ * 与用户的约定：
+ * - 重排落地后，内容尺寸变化超过 RELAYOUT_REFIT_SIZE_DELTA，**或**视口外节点
+ *   占比超过 RELAYOUT_REFIT_OUTSIDE_RATIO，才触发取景——小抖动不抢视角；
+ * - 用户最近 RELAYOUT_REFIT_USER_GRACE_MS 内手动平移/缩放过 → 不取景
+ *   （「我拖到一半被拽回去」比节点暂时在视口外更伤）；超过宽限期后允许再取景；
+ * - 连续重排（收缩动画期间 ResizeObserver 连续上报 → 多次重排）由调用方用
+ *   RELAYOUT_REFIT_COALESCE_MS 的合并窗口调度，只取景一次。
+ * ------------------------------------------------------------------------- */
+
+/** 重排前后内容尺寸相对变化超过该比例（0.25 = 25%）才自动取景 */
+export const RELAYOUT_REFIT_SIZE_DELTA = 0.25
+/** 重排落地后视口外节点占比超过该比例（0.05 = 5%）就视为「图跑出视野」必须取景 */
+export const RELAYOUT_REFIT_OUTSIDE_RATIO = 0.05
+/** 用户手动平移/缩放后的宽限期：窗口内绝不自动取景 */
+export const RELAYOUT_REFIT_USER_GRACE_MS = 10_000
+/** 连续重排的取景合并窗口：窗口内的多次重排落地只触发一次取景 */
+export const RELAYOUT_REFIT_COALESCE_MS = 400
+/**
+ * 程序性视口移动（fitCanvasToContent / 节点定位的 setViewport 动画）的抑制窗口：
+ * xyflow 的 onMoveStart 对这些动画同样触发，窗口内不得误记成用户手动操作。
+ */
+export const PROGRAMMATIC_MOVE_GUARD_MS = 1500
+
+/**
+ * 两个包围盒的尺寸相对变化率：宽/高各自比较取最大（平移不影响，只看尺寸）。
+ * 任一包围盒无效（宽高非正）时返回 Infinity——信息缺失时宁可多取景。
+ */
+export function boundsSizeDeltaRatio(prev: CanvasBounds, next: CanvasBounds): number {
+  if (!(prev.width > 0) || !(prev.height > 0)) return Infinity
+  if (!(next.width > 0) || !(next.height > 0)) return Infinity
+  const dw = Math.abs(next.width - prev.width) / prev.width
+  const dh = Math.abs(next.height - prev.height) / prev.height
+  return Math.max(dw, dh)
+}
+
+/**
+ * 视口当前能看到的**世界坐标**矩形（zoom/平移反推）。
+ * zoom 非正（初始化前/异常态）时返回 null——调用方跳过视口外判定。
+ */
+export function visibleWorldRect(
+  viewport: CanvasViewport,
+  size: CanvasViewportSize,
+): CanvasBounds | null {
+  if (!(viewport.zoom > 0)) return null
+  if (!(size.width > 0) || !(size.height > 0)) return null
+  return {
+    x: -viewport.x / viewport.zoom,
+    y: -viewport.y / viewport.zoom,
+    width: size.width / viewport.zoom,
+    height: size.height / viewport.zoom,
+  }
+}
+
+/** 节点矩形（世界坐标）：位置 + 实测尺寸（未测量时 null，跳过该节点） */
+export interface NodeWorldRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/**
+ * 中心点落在可见矩形之外的节点占比（部分出界不算——用户仍能看到它）。
+ * 无可见矩形（zoom 未初始化）或无节点时返回 0（不触发视口外取景）。
+ */
+export function nodesOutsideRatio(
+  rects: NodeWorldRect[],
+  visible: CanvasBounds | null,
+): number {
+  if (!visible || rects.length === 0) return 0
+  let outside = 0
+  for (const r of rects) {
+    const cx = r.x + r.width / 2
+    const cy = r.y + r.height / 2
+    if (
+      cx < visible.x ||
+      cx > visible.x + visible.width ||
+      cy < visible.y ||
+      cy > visible.y + visible.height
+    ) {
+      outside += 1
+    }
+  }
+  return outside / rects.length
+}
+
+export interface RelayoutRefitInput {
+  /** 重排落地**前**的内容包围盒（旧位置 + 当前实测尺寸） */
+  prevBounds: CanvasBounds
+  /** 重排落地**后**的内容包围盒（新位置 + 实测尺寸） */
+  nextBounds: CanvasBounds
+  /** 重排落地后的全部节点矩形（世界坐标，用于视口外占比） */
+  nodeRects: NodeWorldRect[]
+  /** 当前视口（xyflow transform）与画布像素尺寸 */
+  viewport: CanvasViewport
+  viewportSize: CanvasViewportSize
+  /** 用户最近一次手动平移/缩放的时刻；null = 从未操作 */
+  lastUserMoveAt: number | null
+  now: number
+  /** 覆盖默认阈值（测试/调用方可调） */
+  sizeDeltaThreshold?: number
+  outsideRatioThreshold?: number
+  userGraceMs?: number
+}
+
+export interface RelayoutRefitDecision {
+  refit: boolean
+  reason: 'size-delta' | 'nodes-outside' | null
+}
+
+/**
+ * 重排落地后是否应该自动取景（纯决策，不做任何视口写入）。
+ *
+ * 触发条件（满足其一）+ 用户不在宽限期内：
+ * - 内容尺寸变化超过 sizeDeltaThreshold（默认 25%）；
+ * - 视口外节点占比超过 outsideRatioThreshold（默认 5%）。
+ */
+export function shouldRefitAfterRelayout(input: RelayoutRefitInput): RelayoutRefitDecision {
+  const {
+    prevBounds,
+    nextBounds,
+    nodeRects,
+    viewport,
+    viewportSize,
+    lastUserMoveAt,
+    now,
+    sizeDeltaThreshold = RELAYOUT_REFIT_SIZE_DELTA,
+    outsideRatioThreshold = RELAYOUT_REFIT_OUTSIDE_RATIO,
+    userGraceMs = RELAYOUT_REFIT_USER_GRACE_MS,
+  } = input
+
+  // 用户宽限期优先：窗口内手动操作过 → 绝不抢视角
+  if (lastUserMoveAt !== null && now - lastUserMoveAt < userGraceMs) {
+    return { refit: false, reason: null }
+  }
+
+  const delta = boundsSizeDeltaRatio(prevBounds, nextBounds)
+  if (delta > sizeDeltaThreshold) return { refit: true, reason: 'size-delta' }
+
+  const outside = nodesOutsideRatio(nodeRects, visibleWorldRect(viewport, viewportSize))
+  if (outside > outsideRatioThreshold) return { refit: true, reason: 'nodes-outside' }
+  return { refit: false, reason: null }
+}

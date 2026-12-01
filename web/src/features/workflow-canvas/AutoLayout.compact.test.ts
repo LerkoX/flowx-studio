@@ -20,7 +20,9 @@ import {
   COMPACT_LAYOUT_TRIGGER_SPAN,
   autoLayout,
   compactElkPositions,
+  degradedSpanLimit,
   needsCompaction,
+  readableContentSize,
 } from './AutoLayout'
 import { CANVAS_FIT_PADDING, requiredFitZoom } from './canvasViewport'
 
@@ -334,5 +336,161 @@ describe('compactElkPositions（纯函数）', () => {
     // 6 个节点的小块不折行（≤2 节点才跳过，这里只验证块内相对关系被保留）
     expect(b.width).toBeLessThanOrEqual(COMPACT_LAYOUT_MAX_SPAN)
     expect(overlapPairs(placed, size)).toEqual([])
+  })
+})
+
+describe('实测大卡片下的收敛（perf P-C1）', () => {
+  // P-C1 事故：实测尺寸重排用真实渲染尺寸（展开大卡片 ≈760×925），
+  // 紧凑化按估算尺寸（节点 220 宽）标定的固定跨度上限失守 —— 59 节点实测
+  // 收敛失败（包围盒高度 13000，1440×800 视口首屏 zoom 0.057）。
+  const MEASURED_CARD = { width: 760, height: 925 }
+  const TERMINAL_SIZE = { width: NODE_W, height: NODE_H }
+  const specWith = (size: { width: number; height: number }): GraphSpec => ({
+    groups: 10,
+    perGroup: 6,
+    crossGroupEdges: true,
+    size,
+  })
+
+  /** 节点实际占位尺寸：起止终端是 220×100，业务节点用实测卡片尺寸 */
+  function sizeOfNode(node: Node, card: { width: number; height: number }) {
+    return node.id === '__start__' || node.id === '__end__' ? TERMINAL_SIZE : card
+  }
+
+  /** 按每节点实际尺寸求包围盒（终端节点 220×100，不再用统一尺寸高估） */
+  function boundsMixed(nodes: Node[], card: { width: number; height: number }) {
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    for (const node of nodes) {
+      const s = sizeOfNode(node, card)
+      minX = Math.min(minX, node.position.x)
+      minY = Math.min(minY, node.position.y)
+      maxX = Math.max(maxX, node.position.x + s.width)
+      maxY = Math.max(maxY, node.position.y + s.height)
+    }
+    return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY }
+  }
+
+  function fitZoomMixed(nodes: Node[], card: { width: number; height: number }) {
+    const b = boundsMixed(nodes, card)
+    return requiredFitZoom(
+      { x: b.minX, y: b.minY, width: b.width, height: b.height },
+      VIEWPORT,
+      CANVAS_FIT_PADDING,
+    )
+  }
+
+  function overlapPairsMixed(nodes: Node[], card: { width: number; height: number }) {
+    const pairs: string[] = []
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const a = nodes[i]
+        const b = nodes[j]
+        const sa = sizeOfNode(a, card)
+        const sb = sizeOfNode(b, card)
+        const hit =
+          a.position.x < b.position.x + sb.width &&
+          b.position.x < a.position.x + sa.width &&
+          a.position.y < b.position.y + sb.height &&
+          b.position.y < a.position.y + sa.height
+        if (hit) pairs.push(`${a.id}~${b.id}`)
+      }
+    }
+    return pairs
+  }
+
+  function overlappingFramesMixed(
+    nodes: Node[],
+    groups: ParsedGroup[],
+    card: { width: number; height: number },
+  ) {
+    const frames = groups.map((group) => {
+      const ids = new Set(group.nodeIds)
+      const members = nodes.filter((node) => ids.has(node.id))
+      const b = boundsMixed(members, card)
+      return {
+        id: group.id,
+        minX: b.minX - FRAME_PAD,
+        minY: b.minY - FRAME_PAD - FRAME_TITLE,
+        maxX: b.maxX + FRAME_PAD,
+        maxY: b.maxY + FRAME_PAD,
+      }
+    })
+    const pairs: string[] = []
+    for (let i = 0; i < frames.length; i++) {
+      for (let j = i + 1; j < frames.length; j++) {
+        const a = frames[i]
+        const b = frames[j]
+        if (a.minX < b.maxX && b.minX < a.maxX && a.minY < b.maxY && b.minY < a.maxY) {
+          pairs.push(`${a.id}x${b.id}`)
+        }
+      }
+    }
+    return pairs
+  }
+
+  it.each(['LR', 'TB'] as const)('%s：实测大卡片仍收敛到首屏可读（zoom ≥ 0.08）', async (direction) => {
+    const { nodes, edges, groups } = buildGraph(specWith(MEASURED_CARD))
+    const result = await autoLayout(nodes, edges, { direction, groups })
+    expect(result.degraded).toBeUndefined()
+
+    const zoom = fitZoomMixed(result.nodes, MEASURED_CARD)
+    expect(zoom, '实测大卡片的首屏 zoom 必须 ≥ 0.08').toBeGreaterThanOrEqual(0.08)
+
+    // 收敛结果不得退化为长带/高塔（贴近视口纵横比）
+    const b = boundsMixed(result.nodes, MEASURED_CARD)
+    const aspect = b.width / b.height
+    expect(aspect).toBeGreaterThan(0.35)
+    expect(aspect).toBeLessThan(4)
+
+    // 语义不变：无节点重叠、分组框不重叠
+    expect(overlapPairsMixed(result.nodes, MEASURED_CARD)).toEqual([])
+    expect(overlappingFramesMixed(result.nodes, groups, MEASURED_CARD)).toEqual([])
+  }, 60000)
+
+  it('卡片实际尺寸放大 2 倍后仍收敛：bbox 高度不失控（≤ 首屏可读高度上限）', async () => {
+    const baseSpec = specWith({ width: NODE_W, height: NODE_H })
+    const baseGraph = buildGraph(baseSpec)
+    const baseResult = await autoLayout(baseGraph.nodes, baseGraph.edges, {
+      direction: 'LR',
+      groups: baseGraph.groups,
+    })
+
+    const doubled = { width: NODE_W * 2, height: NODE_H * 2 }
+    const doubledGraph = buildGraph(specWith(doubled))
+    const doubledResult = await autoLayout(doubledGraph.nodes, doubledGraph.edges, {
+      direction: 'LR',
+      groups: doubledGraph.groups,
+    })
+
+    // 尺寸上限 =「首屏可读目标」（1440×800 视口 + 8% 边距 + zoom ≥ 0.08 能装下的包围盒）
+    const cap = readableContentSize()
+    const baseB = boundsMixed(baseResult.nodes, { width: NODE_W, height: NODE_H })
+    const doubledB = boundsMixed(doubledResult.nodes, doubled)
+
+    // 高度上限：可读目标的 ~1.05 倍内（允许起止节点钉位的少量溢出）
+    expect(doubledB.height, '放大 2 倍后的 bbox 高度必须收敛到首屏可读上限附近').toBeLessThanOrEqual(
+      cap.height * 1.05,
+    )
+    // 且不能比基准布局（估算尺寸）的高度放大超过 2.2 倍 —— 紧凑化必须
+    // 跟随尺寸尺度收敛，而不是按固定像素上限失守
+    expect(doubledB.height / Math.max(baseB.height, 1)).toBeLessThanOrEqual(2.2)
+
+    const zoom = fitZoomMixed(doubledResult.nodes, doubled)
+    expect(zoom).toBeGreaterThanOrEqual(0.08)
+    expect(overlapPairsMixed(doubledResult.nodes, doubled)).toEqual([])
+    expect(overlappingFramesMixed(doubledResult.nodes, doubledGraph.groups, doubled)).toEqual([])
+  }, 120000)
+
+  it('降级布局（estimateLayout）的跨度按实测尺寸自适应放大', () => {
+    const fakeNodes = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `n${i}`, position: { x: 0, y: 0 }, data: {} }))
+    // 估算尺寸（220 宽）：基准 2400 ≈ 10 卡/行
+    expect(degradedSpanLimit(fakeNodes(6), () => ({ width: NODE_W, height: NODE_H }))).toBe(2400)
+    // 实测大卡片（760 宽）：跨度 ≈ 10 × 760 = 7600，不再用固定 2400
+    expect(degradedSpanLimit(fakeNodes(6), () => MEASURED_CARD)).toBe(7600)
+    // 显式 override 仍然优先
+    expect(degradedSpanLimit(fakeNodes(6), () => MEASURED_CARD, 3000)).toBe(3000)
   })
 })

@@ -2,6 +2,7 @@ import ELK, { type ELK as ElkApi, type ElkExtendedEdge, type ElkNode, type ElkPo
 import elkWorkerUrl from 'elkjs/lib/elk-worker.min.js?url'
 import type { Node, Edge } from '@xyflow/react'
 import type { ParsedGroup } from '@/utils/mermaidParser'
+import { CANVAS_FIT_PADDING } from './canvasViewport'
 
 // 起止虚拟节点（[*] 映射的 __start__/__end__）不进 ELK：compound 分组布局下，
 // 根层级的起止节点连向组内节点的跨层级边会打乱 ELK 全局分层
@@ -91,7 +92,15 @@ export interface AutoLayoutOptions {
   degradedMaxSpan?: number
 }
 
-/** 布局降级原因：timeout=ELK 超时未返回；layout-error=ELK 抛错/worker 崩溃 */
+/**
+ * 降级布局单条「带」的交叉轴跨度基准（px）：按**估算尺寸**（节点 ≈220px 宽）标定，
+ * ≈10 个节点宽。实测尺寸（展开大卡片可达 700-900px 宽）下按节点尺度自适应放大
+ *（见 degradedSpanLimit），否则层内折行会在大卡片上失效——一张卡就占满一行。
+ */
+export const DEGRADED_LAYOUT_MAX_SPAN = 2400
+
+/** 降级布局跨度自适应的基准：跨度 ≈ 这么多个「平均节点宽」 */
+export const DEGRADED_SPAN_NODE_COUNT = 10
 export type LayoutDegradedReason = 'timeout' | 'layout-error'
 
 export interface AutoLayoutResult {
@@ -232,12 +241,28 @@ export async function autoLayout(
  * 降级路径不能把画布拉成一条超长带：46 节点 / 9 分组的图整图分层时，同一层的
  * 几十个节点会排成 16970px 宽的长带（E2E round3 实测），即使 minZoom 再小，
  * 首屏也只剩缩略像素。超宽的层必须折行成多行，让降级结果接近一个紧凑矩形。
+ * 跨度限制按节点实际尺度自适应（degradedSpanLimit）：估算尺寸下 ≈2400
+ *（10 卡/行），实测大卡片下等比放大，折行口径不变。
  */
-export const DEGRADED_LAYOUT_MAX_SPAN = 2400
-
 // 降级布局的紧凑间距（比 ELK 正常间距更紧：降级只求「看得全、点得到」）
 const DEGRADED_NODE_SEP = 20
 const DEGRADED_RANK_SEP = 40
+
+/**
+ * 降级布局的交叉轴跨度限制：默认按**当前节点的实际尺度**自适应。
+ *
+ * 基准 DEGRADED_LAYOUT_MAX_SPAN=2400 是按估算尺寸（≈220px 宽的卡）调的：
+ * 实测重排传入的是真实渲染尺寸（展开大卡片 700-900px 宽），固定 2400 会让
+ * 每层只装得下 2~3 张卡、层全部竖着堆——59 节点实测能堆到 13000+ 高。
+ * 按「10 个平均节点宽」缩放后，大卡片下图依然收敛到 ≈10 卡/行的紧凑矩形。
+ */
+export function degradedSpanLimit(nodes: Node[], sizeOfNode: (n: Node) => Size, override?: number): number {
+  if (override !== undefined) return Math.max(NODE_WIDTH, override)
+  let total = 0
+  for (const n of nodes) total += sizeOfNode(n).width
+  const avg = nodes.length > 0 ? total / nodes.length : NODE_WIDTH
+  return Math.max(DEGRADED_LAYOUT_MAX_SPAN, Math.round(avg * DEGRADED_SPAN_NODE_COUNT))
+}
 
 /** 单个「块」（一个 subgraph 或未分组节点）在局部坐标系里的排布结果 */
 interface BlockPlacement {
@@ -372,8 +397,9 @@ export function estimateLayout(
   options: AutoLayoutOptions = {},
 ): { nodes: Node[]; edges: Edge[] } {
   const { direction = 'TB', nodeSizeOverride, groups } = options
-  const spanLimit = Math.max(NODE_WIDTH, options.degradedMaxSpan ?? DEGRADED_LAYOUT_MAX_SPAN)
   const sizeOf = (node: Node): Size => nodeSizeOverride ?? nodeSize(node)
+  // 跨度按当前节点尺度自适应（估算尺寸下与旧常量 2400 一致，不改变既有行为）
+  const spanLimit = degradedSpanLimit(nodes, sizeOf, options.degradedMaxSpan)
   const sizeById = new Map(nodes.map((n) => [n.id, sizeOf(n)]))
 
   // 分块：一个节点只归入首个包含它的组（与 ELK compound 分支同一口径）
@@ -455,12 +481,45 @@ export const COMPACT_LAYOUT_TRIGGER_ASPECT = 6
 export const COMPACT_LAYOUT_TRIGGER_MIN_NODES = 20
 /** 紧凑化目标纵横比（≈1440×800 视口） */
 export const COMPACT_LAYOUT_TARGET_ASPECT = 1.8
-/** 紧凑化结果的跨度上限（宽/高；单节点或单分组本身更宽时允许突破） */
+/**
+ * 首屏可读 zoom 下限：紧凑化结果的验收线。1440×800 视口、8% 取景边距下
+ * zoom ≥ 0.08 时文字基本可读（E2E 验收口径）。
+ */
+export const COMPACT_LAYOUT_MIN_ZOOM = 0.08
+/** 首屏可读目标的基准视口（compactElkPositions 的默认收敛目标） */
+export const COMPACT_LAYOUT_BASE_VIEWPORT = { width: 1440, height: 800 }
+/**
+ * 紧凑化结果的跨度上限（宽/高）。
+ *
+ * 旧值固定 6000 是按**估算尺寸**（节点 ≈220px 宽）标定的；实测重排传入真实
+ * 渲染尺寸（展开大卡片 700-900px）后，块的最小宽度就接近 800，固定 6000 的
+ * 行宽把大块压成 2 块/行、行数堆叠 —— 59 节点实测收敛失败（高度 13000，
+ * zoom 0.057）。现在默认用「首屏可读目标」：在基准视口 + COMPACT_LAYOUT_MIN_ZOOM
+ * 下能完整容纳的内容尺寸（≈16666×9259，与 canvasViewport 的取景口径一致），
+ * 即「紧凑化结果必须能以可读 zoom 一屏装下」。固定值仍可通过 spanCap 参数覆盖。
+ */
 export const COMPACT_LAYOUT_MAX_SPAN = 6000
 /** 块间距：必须大于 GroupFrames 的两侧内边距(32×2) + 标题高度(40)，否则分组框相撞 */
 export const COMPACT_LAYOUT_BLOCK_GAP = 120
 /** 折行时块内尝试的目标纵横比候选（择优，不是硬约束） */
 const COMPACT_BLOCK_ASPECT_CANDIDATES = [1, 1.5, 2.2, 3.2, 4.6] as const
+
+/**
+ * 在给定视口 + zoom 下限下能完整容纳的内容尺寸（取景边距口径与
+ * canvasViewport.viewportForContent 一致）。这是紧凑化/降级布局的
+ * 「首屏可读」收敛目标。
+ */
+export function readableContentSize(
+  viewport: Size = COMPACT_LAYOUT_BASE_VIEWPORT,
+  minZoom: number = COMPACT_LAYOUT_MIN_ZOOM,
+  padding: number = CANVAS_FIT_PADDING,
+): Size {
+  const factor = 1 + Math.min(Math.max(padding, 0), 0.5)
+  return {
+    width: viewport.width / (factor * minZoom),
+    height: viewport.height / (factor * minZoom),
+  }
+}
 
 /** 是否需要对 ELK 结果做紧凑化收敛 */
 export function needsCompaction(width: number, height: number, nodeCount: number): boolean {
@@ -671,12 +730,14 @@ function packingScore(width: number, height: number, spanCap: Size): number {
   return ratio + overshoot * 4
 }
 
-/** 行宽候选搜索：选最接近目标纵横比的行宽 */
+/** 行宽候选搜索：选最接近目标纵横比的行宽（跨度超限仍有 overshoot 惩罚，但不再硬 cap ——
+ *  硬 cap 在 spanCap.width 会把大块图锁死成「少块/行 → 行数堆叠」的高塔形，实测尺寸下
+ *  正是 13000 高的成因；放开后「更宽一行」的候选能参与择优，由分数决定胜负） */
 function chooseRowWidth(blocks: BlockRect[], gap: number, spanCap: Size): number {
   const widths = blocks.map((b) => b.width)
   const lo = Math.max(1, ...widths)
   const total = widths.reduce((sum, w) => sum + w, 0) + gap * Math.max(0, blocks.length - 1)
-  const hi = Math.max(lo, Math.min(total, spanCap.width))
+  const hi = Math.max(lo, total)
   let best = { score: Infinity, width: lo }
   for (let i = 0; i <= 24; i++) {
     const width = lo + ((hi - lo) * i) / 24
@@ -877,12 +938,15 @@ async function layoutWithElk(
       if (laid) elkPositions.set(node.id, { x: laid.x ?? 0, y: laid.y ?? 0 })
     }
     // 起止虚拟节点钉在内容两端（各占一格 + 一段 rank 间距），预留它们的跨度，
-    // 保证「含起止节点」的最终包围盒也不超过上限
+    // 保证「含起止节点」的最终包围盒也不超过上限。
+    // 上限 =「首屏可读目标」：基准视口 + zoom 下限下能一屏装下的尺寸（见
+    // COMPACT_LAYOUT_MAX_SPAN 注释 —— 固定 6000 在实测大卡片上收敛失败）。
+    const readable = readableContentSize()
     const pinnedCount = nodes.filter((n) => isTerminal(n.id)).length
     const reserve = pinnedCount > 0 ? 2 * (NODE_WIDTH + RANK_SEP) : 0
     const spanCap = {
-      width: COMPACT_LAYOUT_MAX_SPAN - (direction === 'LR' ? reserve : 0),
-      height: COMPACT_LAYOUT_MAX_SPAN - (direction === 'TB' ? reserve : 0),
+      width: Math.max(COMPACT_LAYOUT_MAX_SPAN, readable.width) - (direction === 'LR' ? reserve : 0),
+      height: Math.max(COMPACT_LAYOUT_MAX_SPAN, readable.height) - (direction === 'TB' ? reserve : 0),
     }
     const compactPositions = compactElkPositions(
       compactInput,

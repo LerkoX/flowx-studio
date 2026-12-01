@@ -16,9 +16,16 @@ import {
   CANVAS_MAX_ZOOM,
   CANVAS_MIN_ZOOM,
   MULTI_SELECTION_KEY_CODES,
+  RELAYOUT_REFIT_USER_GRACE_MS,
+  boundsSizeDeltaRatio,
   canvasFitPadding,
+  nodesOutsideRatio,
   requiredFitZoom,
+  shouldRefitAfterRelayout,
   viewportForContent,
+  visibleWorldRect,
+  type NodeWorldRect,
+  type RelayoutRefitInput,
 } from './canvasViewport'
 
 const CONTENT_16970 = { x: 0, y: 0, width: 16970, height: 6309 }
@@ -136,5 +143,110 @@ describe('取景边距与多选键位配置', () => {
     const keys = [...MULTI_SELECTION_KEY_CODES]
     expect(keys).toContain('Shift')
     expect(keys).toContain('Control')
+  })
+})
+
+describe('重排后自动取景的决策（perf P-C1）', () => {
+  // P-C1 事故形状：59 节点重排后包围盒 4102→13000 高，zoom 没跟随，44/59 节点出视口
+  const PREV = { x: 0, y: 0, width: 4000, height: 4100 }
+  const NEXT = { x: 0, y: 0, width: 5000, height: 13000 }
+  const NOW = 1_000_000
+
+  /** 构造“内容在视口外”的场景：zoom 固定、可见窗口只盖住左上角 */
+  function outsideInput(overrides: Partial<RelayoutRefitInput> = {}): RelayoutRefitInput {
+    const zoom = 0.2
+    const nodeRects: NodeWorldRect[] = Array.from({ length: 59 }, (_, i) => ({
+      x: 200 + (i % 10) * 500,
+      y: 200 + Math.floor(i / 10) * 900,
+      width: 300,
+      height: 400,
+    }))
+    return {
+      prevBounds: PREV,
+      nextBounds: NEXT,
+      nodeRects,
+      viewport: { x: -80, y: -80, zoom },
+      viewportSize: { width: 1440, height: 800 },
+      lastUserMoveAt: null,
+      now: NOW,
+      ...overrides,
+    }
+  }
+
+  it('① 未手动操作：尺寸变化超阈值 → 取景', () => {
+    const d = shouldRefitAfterRelayout(outsideInput())
+    expect(d.refit).toBe(true)
+    expect(d.reason).toBe('size-delta')
+  })
+
+  it('① 已手动操作且在宽限期内 → 不取景（不抢视角），超过宽限期 → 允许取景', () => {
+    const recent = outsideInput({ lastUserMoveAt: NOW - 1_000 })
+    expect(shouldRefitAfterRelayout(recent)).toEqual({ refit: false, reason: null })
+
+    const stale = outsideInput({ lastUserMoveAt: NOW - (RELAYOUT_REFIT_USER_GRACE_MS + 1) })
+    const d = shouldRefitAfterRelayout(stale)
+    expect(d.refit).toBe(true)
+    expect(d.reason).toBe('size-delta')
+  })
+
+  it('① 尺寸变化未超阈值但视口外节点超比例 → 取景（nodes-outside）', () => {
+    // 内容尺寸几乎没变，但视口只盖住左上角：54/59 个节点中心在视口外
+    const input = outsideInput({
+      prevBounds: { x: 0, y: 0, width: 5000, height: 8000 },
+      nextBounds: { x: 0, y: 0, width: 5000, height: 8000 },
+    })
+    const d = shouldRefitAfterRelayout(input)
+    expect(d.refit).toBe(true)
+    expect(d.reason).toBe('nodes-outside')
+  })
+
+  it('① 尺寸变化小且全部节点在视口内 → 不取景', () => {
+    // zoom 0.2 + viewport(-80,-80) → 可见世界区 x∈[400,7600], y∈[400,4400]：
+    // 节点全部排在可见区内
+    const input = outsideInput({
+      prevBounds: { x: 400, y: 400, width: 6000, height: 2000 },
+      nextBounds: { x: 400, y: 400, width: 6000, height: 2000 },
+      nodeRects: Array.from({ length: 20 }, (_, i) => ({
+        x: 500 + (i % 10) * 600,
+        y: 500 + Math.floor(i / 10) * 900,
+        width: 300,
+        height: 400,
+      })),
+    })
+    expect(shouldRefitAfterRelayout(input)).toEqual({ refit: false, reason: null })
+  })
+
+  it('① 阈值可配置：自定义 sizeDeltaThreshold/outsideRatioThreshold 生效', () => {
+    // 实际变化率 ≈ max(500/4000, 8900/4100) ≈ 2.17；阈值 3 → 不触发 size-delta
+    const strict = outsideInput({ sizeDeltaThreshold: 3 })
+    expect(shouldRefitAfterRelayout(strict).reason).toBe('nodes-outside')
+
+    // 关掉视口外判定 + 放大尺寸阈值 → 完全不触发
+    const off = outsideInput({ sizeDeltaThreshold: 3, outsideRatioThreshold: 1.1 })
+    expect(shouldRefitAfterRelayout(off)).toEqual({ refit: false, reason: null })
+  })
+
+  it('辅助函数：尺寸变化率 / 可见世界矩形 / 视口外占比', () => {
+    // 变化率以基准为分母（非对称）：4102→13000 高的实测事故 ≈ 2.17，反向 ≈ 0.68
+    expect(boundsSizeDeltaRatio(PREV, NEXT)).toBeCloseTo(8900 / 4100, 6)
+    expect(boundsSizeDeltaRatio(NEXT, PREV)).toBeCloseTo(8900 / 13000, 6)
+    // 平移不影响尺寸变化率
+    expect(boundsSizeDeltaRatio(PREV, { ...NEXT, x: 999, y: 999 })).toBe(boundsSizeDeltaRatio(PREV, NEXT))
+    // 无效包围盒 → Infinity（宁可多取景）
+    expect(boundsSizeDeltaRatio({ ...PREV, width: 0 }, NEXT)).toBe(Infinity)
+
+    const visible = visibleWorldRect({ x: -100, y: -200, zoom: 0.5 }, { width: 1000, height: 800 })!
+    expect(visible).toEqual({ x: 200, y: 400, width: 2000, height: 1600 })
+    expect(visibleWorldRect({ x: 0, y: 0, zoom: 0 }, { width: 1000, height: 800 })).toBeNull()
+
+    const visibleRect = visibleWorldRect({ x: 0, y: 0, zoom: 1 }, { width: 1000, height: 800 })
+    const rects = [
+      { x: 100, y: 100, width: 50, height: 50 }, // 中心在内
+      { x: 900, y: 100, width: 300, height: 50 }, // 部分出界，中心在外 → 算出界
+      { x: -1500, y: 0, width: 100, height: 100 }, // 完全在外
+    ]
+    expect(nodesOutsideRatio(rects, visibleRect)).toBeCloseTo(2 / 3, 6)
+    expect(nodesOutsideRatio(rects, null)).toBe(0)
+    expect(nodesOutsideRatio([], visibleRect)).toBe(0)
   })
 })

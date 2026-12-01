@@ -21,8 +21,14 @@ import {
   CANVAS_MAX_ZOOM,
   CANVAS_MIN_ZOOM,
   MULTI_SELECTION_KEY_CODES,
+  RELAYOUT_REFIT_COALESCE_MS,
+  PROGRAMMATIC_MOVE_GUARD_MS,
+  RELAYOUT_REFIT_USER_GRACE_MS,
   canvasFitPadding,
+  shouldRefitAfterRelayout,
   viewportForContent,
+  type CanvasBounds,
+  type NodeWorldRect,
 } from './canvasViewport'
 import { useWorkflowStore } from '@/stores/workflowStore'
 import { useExecutionStore, selectActiveRun } from '@/stores/executionStore'
@@ -54,7 +60,6 @@ const NODE_PREVIEW_THROTTLE_MS = 200
 // 实测尺寸重排的防抖窗口：收缩/展开会让 ResizeObserver 在 300ms 过渡里连续上报
 // 中间尺寸，等尺寸稳定再跑 ELK，避免中间态布局反复落地
 const MEASURED_LAYOUT_DEBOUNCE_MS = 120
-
 // 节点参数防抖持久化的挂起冲刷句柄（模块级，画布单实例）
 // 运行流水线从 DB 读 YAML：800ms 防抖窗口内点击运行会拿到旧参数，
 // 运行前必须 await flushNodeParamsPersist() 把挂起的 PUT 立即落库
@@ -410,6 +415,32 @@ function WorkflowCanvasInner({
   isMobileRef.current = isMobile
   const [, setSelectedNode] = useState<string | null>(null)
 
+  // ---- 重排后自动取景（perf P-C1）----
+  // 事故：59 节点大图初始 fitView（zoom 0.205）后，实测尺寸重排把包围盒从
+  // 4102 撑到 13000 高，zoom 没有跟随 —— 44/59 节点被挤出视口。
+  // 用户手动平移/缩放的时刻（宽限期内不自动取景，避免「拖到一半被拽回去」）
+  const lastUserMoveAtRef = useRef<number | null>(null)
+  // 程序性视口移动（取景/节点定位）的抑制窗口：xyflow 的 onMoveStart 对
+  // setViewport/setCenter 的动画同样触发，不得误记成用户手动操作。
+  // 挂载即带窗口：ReactFlow 的初始 fitView prop 不经过 fitCanvasToContent，
+  // 其 onMoveStart 在任何 effect 之前触发，只有实例化时预置窗口才盖得住
+  const programmaticMoveUntilRef = useRef(Date.now() + PROGRAMMATIC_MOVE_GUARD_MS)
+  const markProgrammaticMove = useCallback(() => {
+    programmaticMoveUntilRef.current = Date.now() + PROGRAMMATIC_MOVE_GUARD_MS
+  }, [])
+  const handleMoveStart = useCallback(() => {
+    const now = Date.now()
+    if (now < programmaticMoveUntilRef.current) return
+    lastUserMoveAtRef.current = now
+  }, [])
+  // 用户是否在取景宽限期内手动操作过（调度时与触发时各查一次：合并窗口内
+  // 用户开始拖动也不得再取景）
+  const isUserInRefitGrace = useCallback((now = Date.now()) => {
+    const at = lastUserMoveAtRef.current
+    const graceMs = RELAYOUT_REFIT_USER_GRACE_MS
+    return at !== null && now - at < graceMs
+  }, [])
+
   /**
    * 把全部节点放进视口（取景）。
    *
@@ -421,6 +452,8 @@ function WorkflowCanvasInner({
   const fitCanvasToContent = useCallback(
     (duration = 500) => {
       const padding = canvasFitPadding(isMobileRef.current)
+      // 程序性视口移动：抑制窗口内的 onMoveStart 不记成用户手动操作
+      markProgrammaticMove()
       try {
         const { width, height } = flowStore.getState()
         const bounds = getNodesBounds(nodesRef.current)
@@ -439,7 +472,76 @@ function WorkflowCanvasInner({
       }
       fitView({ padding, duration })
     },
-    [fitView, getNodesBounds, setViewport, flowStore],
+    [fitView, getNodesBounds, setViewport, flowStore, markProgrammaticMove],
+  )
+  // 连续重排合并：窗口内的多次重排落地只取景一次（收缩动画期间 ResizeObserver
+  // 连续上报 → 多轮重排，逐轮取景会连续拽动视野）
+  const refitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const scheduleRefit = useCallback(() => {
+    if (refitTimerRef.current) clearTimeout(refitTimerRef.current)
+    refitTimerRef.current = setTimeout(() => {
+      refitTimerRef.current = null
+      if (isUserInRefitGrace()) return
+      fitCanvasToContent(RELAYOUT_REFIT_COALESCE_MS)
+    }, RELAYOUT_REFIT_COALESCE_MS)
+  }, [fitCanvasToContent, isUserInRefitGrace])
+  // 卸载时清掉挂起的取景定时器
+  useEffect(() => {
+    return () => {
+      if (refitTimerRef.current) clearTimeout(refitTimerRef.current)
+    }
+  }, [])
+
+  /**
+   * 重排落地后按需重新取景（判定口径见 shouldRefitAfterRelayout）：
+   * 内容尺寸变化超阈值或视口外节点超比例、且用户不在宽限期内，才取景一次。
+   *
+   * @param prevNodes 重排落地前的节点（旧位置；尺寸已是实测值）
+   * @param nextNodes 重排落地后的节点（新位置 + 实测尺寸）
+   */
+  const maybeRefitAfterRelayout = useCallback(
+    (prevNodes: Node[], nextNodes: Node[]) => {
+      const rectOf = (n: Node): NodeWorldRect => {
+        const ui = (n.data as Record<string, unknown> | undefined)?.ui as
+          | { width?: number; height?: number }
+          | undefined
+        const width = n.measured?.width ?? (ui ? (ui.width || 260) + 28 : 220)
+        const height = n.measured?.height ?? (ui ? 100 + (ui.height || 120) + 24 : 100)
+        return { x: n.position.x, y: n.position.y, width, height }
+      }
+      const boundsOf = (list: Node[]): CanvasBounds | null => {
+        if (list.length === 0) return null
+        let minX = Infinity
+        let minY = Infinity
+        let maxX = -Infinity
+        let maxY = -Infinity
+        for (const n of list) {
+          const r = rectOf(n)
+          minX = Math.min(minX, r.x)
+          minY = Math.min(minY, r.y)
+          maxX = Math.max(maxX, r.x + r.width)
+          maxY = Math.max(maxY, r.y + r.height)
+        }
+        return { x: minX, y: minY, width: maxX - minX, height: maxY - minY }
+      }
+      const prevBounds = boundsOf(prevNodes)
+      const nextBounds = boundsOf(nextNodes)
+      if (!prevBounds || !nextBounds) return
+      const { width, height, transform } = flowStore.getState()
+      const nodeRects = nextNodes.map(rectOf)
+      const decision = shouldRefitAfterRelayout({
+        prevBounds,
+        nextBounds,
+        nodeRects,
+        viewport: { x: transform[0], y: transform[1], zoom: transform[2] },
+        viewportSize: { width, height },
+        lastUserMoveAt: lastUserMoveAtRef.current,
+        now: Date.now(),
+      })
+      if (!decision.refit) return
+      scheduleRefit()
+    },
+    [flowStore, scheduleRefit],
   )
   // 精确选择器订阅：避免 store 中无关字段变化触发整个画布重渲染
   const currentWorkflow = useWorkflowStore((s) => s.currentWorkflow)
@@ -1044,13 +1146,16 @@ function WorkflowCanvasInner({
       const ticket = claimLayoutTicket()
       autoLayout(nodesRef.current, edgesRef.current, { direction, groups: graphGroupsRef.current })
         .then(({ nodes: layoutedNodes, edges: layoutedEdges, degraded }) => {
-          if (cancelled) return
+        if (cancelled) return
           if (degraded) {
             // 重排超时/失败：保留当前位置（估算布局只会让节点跳一次更差的位置），
-            // 并清除去重 key，等下一次尺寸变化再试
+            // 并清除去重 key，等下一次尺寸变化再试。
+            // 位置未变但节点尺寸已变（收缩/展开）：同样的取景判定仍然适用 ——
+            // 展开后内容撑大、节点跑到视口外时把视野拉回来（perf P-C1）
             console.warn('Measured-size relayout degraded:', degraded)
             layoutKeyRef.current = ''
             notifyLayoutDegraded(degraded)
+            maybeRefitAfterRelayout(nodesRef.current, nodesRef.current)
             return
           }
           // 过期结果不得写回：这条重排在飞期间可能已有更新的布局落地
@@ -1060,8 +1165,12 @@ function WorkflowCanvasInner({
           }
           layoutKeyRef.current = measuredSizeKey
           // 重排只改 position：选中态必须跟过去，否则「选中 → 展开/收起 → 选中丢失」
+          const prevNodes = nodesRef.current
           setNodes(carryNodeSelection(layoutedNodes, nodesRef.current))
           setEdges(layoutedEdges)
+          // 重排落地后按需重新取景（perf P-C1）：尺寸变化超阈值或视口外节点
+          // 超比例、且用户不在宽限期内时，把内容重新纳入视口（只触发一次）
+          maybeRefitAfterRelayout(prevNodes, layoutedNodes)
         })
         .catch((err) => {
           if (cancelled) return
@@ -1073,7 +1182,7 @@ function WorkflowCanvasInner({
       cancelled = true
       clearTimeout(timer)
     }
-  }, [measuredSizeKey, direction, layoutEpoch, setNodes, setEdges, notifyLayoutDegraded, claimLayoutTicket, commitLayoutTicket])
+  }, [measuredSizeKey, direction, layoutEpoch, setNodes, setEdges, notifyLayoutDegraded, claimLayoutTicket, commitLayoutTicket, maybeRefitAfterRelayout])
 
   // 实时同步执行状态：空状态表（退出回放态/新执行开始）时全量复位为 idle，
   // 不能 early-return，否则上一轮的着色会残留在节点上
@@ -1332,6 +1441,8 @@ function WorkflowCanvasInner({
       })
       // 居中：按实测尺寸取中心点（未测量时用节点默认尺寸兜底）；
       // 已放大的视野保持当前缩放，缩得很小的视野拉到 0.6 以便看清节点内容
+      // 程序性移动：抑制窗口内的 onMoveStart 不记成用户手动操作（perf P-C1）
+      markProgrammaticMove()
       const width = node.measured?.width ?? 260
       const height = node.measured?.height ?? 120
       setCenter(node.position.x + width / 2, node.position.y + height / 2, {
@@ -1339,7 +1450,7 @@ function WorkflowCanvasInner({
         duration: 500,
       })
     })
-  }, [setNodes, setCenter, getZoom])
+  }, [setNodes, setCenter, getZoom, markProgrammaticMove])
 
   // 将执行实例 metadata 中的节点输出（扁平点键：GetWeather.city）按节点分发到 nodeRuntimeData，
   // 驱动画布节点的「返回」区域与自定义 UI 组件展示真实数据
@@ -1763,14 +1874,15 @@ function WorkflowCanvasInner({
     setSelectedNode(node.id)
   }, [])
 
-  // 一键收缩/展开所有节点：实测尺寸重排是异步的（内容变化 → ResizeObserver →
-  // dimension change → dagre 重排），延迟取景等重排落定后再适配视野。
-  // 取景走 fitCanvasToContent（自行 clamp）：收缩后内容变小 / 大图降级布局超宽时，
-  // 内置 fitView 会被 minZoom 夹住而把边缘节点留在视口外（E2E round3）
+
+  // 一键收缩/展开所有节点：节点尺寸变化 → measuredSizeKey 换代 → 实测重排落地
+  // 后由「重排自动取景」统一重新取景（perf P-C1）。
+  // 不再用 setTimeout(450) 定时取景：实测重排是异步的（防抖 120ms + ELK 秒级），
+  // 450ms 时重排往往未落地，定时取景用的是**旧位置 + 新尺寸**的错误包围盒，
+  // 会把视野拽到一个错误的框上，重排落地后再拽回来 —— 连续两次反向动画。
   const handleToggleAllNodes = useCallback(() => {
     setNodesCollapsed(!nodesCollapsed)
-    setTimeout(() => fitCanvasToContent(500), 450)
-  }, [nodesCollapsed, setNodesCollapsed, fitCanvasToContent])
+  }, [nodesCollapsed, setNodesCollapsed])
 
   return (
     <div className="w-full h-full relative">
@@ -1780,6 +1892,10 @@ function WorkflowCanvasInner({
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodeClick={onNodeClick}
+        // 用户手动平移/缩放的时刻：重排自动取景的宽限期基准（perf P-C1）。
+        // 程序性移动（setViewport/setCenter 动画）同样会触发本回调，由
+        // handleMoveStart 内的抑制窗口过滤
+        onMoveStart={handleMoveStart}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         fitView

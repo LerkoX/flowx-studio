@@ -144,7 +144,8 @@ class MockEventSource {
     MockEventSource.instances.push(this)
   }
   addEventListener(type: string, fn: (e: MessageEvent) => void) {
-    ;(this.listeners[type] ||= []).push(fn)
+    this.listeners[type] ||= []
+    this.listeners[type].push(fn)
   }
   close() {}
   emit(type: string, data: unknown) {
