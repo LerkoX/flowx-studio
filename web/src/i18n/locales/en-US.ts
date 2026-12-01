@@ -125,6 +125,7 @@ export default {
     continueRun: 'Continue',
     continueExecution: 'Continue selected execution (runs new nodes only)',
     noNewNodes: 'No new nodes to continue',
+    runBlockedByActiveRun: 'Execution #{{id}} is running: stop it before starting a new run',
     pauseExecution: 'Pause execution (takes effect after current layer finishes)',
     resumeExecution: 'Resume execution',
     cancelExecution: 'Cancel execution',

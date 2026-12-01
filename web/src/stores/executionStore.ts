@@ -4,6 +4,20 @@ import type { ExecutionStatus, ExecutionNode, ExecutionLog } from '@/types/execu
 
 export type LogLevel = 'INFO' | 'WARN' | 'ERROR' | 'DEBUG' | 'FATAL'
 
+// 后台运行：不是本浏览器发起（CLI / 另一台设备 / 另一个标签页）的执行。
+// runningExecutionId 只在本端 startRun 成功时写入，光靠它的话他端发起的执行在
+// 画布里完全不可见——没有「执行中 #id」胶囊、没有暂停/终止入口，运行按钮还能再
+// 点出一串并发执行（最需要「一键停卡」的场景恰恰看不到也停不下来）。
+// 这里保存「按执行列表反查到的本流水线存活执行」，作为可观测的后台运行状态。
+export interface ObservedRun {
+  executionId: string
+  workflowId: string | null
+  status: 'running' | 'paused'
+}
+
+// 执行终态：落到这些状态即视为「不再运行」，后台运行状态必须清理（防幽灵胶囊）
+const TERMINAL_STATUSES = new Set(['success', 'failed', 'cancelled'])
+
 interface LogFilter {
   levels: LogLevel[]
   searchQuery: string
@@ -22,6 +36,8 @@ interface ExecutionState {
   // 重新选中该执行时依此标记从 DB 重载日志补齐缺口。null 表示无缺口
   liveLogGapExecutionId: string | null
   executions: ExecutionStatus[]
+  // 后台运行（他端发起）：见 ObservedRun。null 表示本流水线没有存活执行
+  observedRun: ObservedRun | null
   selectedExecutionId: string | null
   selectedExecution: ExecutionStatus | null
   // 选中执行的运行时快照 YAML（该执行的独立图定义，与流水线模板解耦）；
@@ -46,6 +62,10 @@ interface ExecutionState {
   logFilter: LogFilter
 
   loadExecutions: (workflowId: string) => Promise<void>
+  // 从执行列表反查该流水线是否有存活执行（running/paused），写入 observedRun。
+  // 打开画布 / 切换流水线 / 窗口重新可见时调用；找不到即清空（不留幽灵胶囊）
+  syncObservedRun: (workflowId?: string | number | null) => Promise<void>
+  clearObservedRun: (executionId?: string) => void
   // 下拉懒加载下一页执行历史（到底自动触发，内部判重与并发保护）
   loadMoreExecutions: () => Promise<void>
   selectExecution: (id: string | null) => Promise<void>
@@ -92,6 +112,9 @@ const EXECUTION_PAGE_SIZE = 50
 
 // 过滤条件变化时防抖重载日志
 let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+// 后台运行反查的序号：并发/过期响应守卫（只让最后一次反查写回 state）
+let observedRunSeq = 0
 
 // 实时日志批量追加：SSE 高频推送时先入缓冲，合并为一次 set 再通知订阅者，
 // 避免每条日志都触发一次全量重渲染（渲染风暴）
@@ -152,6 +175,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
   executionLog: [],
   logsTotal: 0,
   droppedFromFront: 0,
+  observedRun: null,
   loadingHistory: false,
   loadingNodes: false,
   loadingLogs: false,
@@ -162,6 +186,53 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
     searchQuery: '',
     nodeFilter: null,
     autoScroll: true,
+  },
+
+  // 反查「本流水线是否有他端发起的存活执行」。
+  // 执行列表默认按 created_at 倒序分页，长跑执行的创建时间可能很靠前（≠ 第一页），
+  // 因此不能拉第一页再客户端过滤，而要按 status 精确查询（后端 status 过滤）。
+  // running 比 paused 优先：有正在烧卡的执行时，胶囊应该指向它（可一键终止）
+  syncObservedRun: async (workflowId) => {
+    const wideId = workflowId === undefined || workflowId === null || workflowId === ''
+      ? null
+      : String(workflowId)
+    if (!wideId) {
+      set({ observedRun: null })
+      return
+    }
+    // 本次反查序号：await 期间又切了流水线或又发起一次反查时，旧结果直接丢弃
+    const seq = ++observedRunSeq
+    try {
+      const [runningResp, pausedResp] = await Promise.all([
+        getExecutions({ workflow_id: Number(wideId), status: 'running', page: 1, page_size: 10 }),
+        getExecutions({ workflow_id: Number(wideId), status: 'paused', page: 1, page_size: 10 }),
+      ])
+      if (seq !== observedRunSeq) return
+      // status 由服务端过滤，这里再核一遍（列表接口若忽略过滤参数/返回缓存数据，
+      // 不核对就会把已结束的执行当成「后台运行中」，留下停不掉的幽灵胶囊）
+      const pick = (items: unknown[] | undefined, status: 'running' | 'paused') =>
+        (items || [])
+          .map(normalizeExecution)
+          .filter((e) => e.status === status && String(e.workflowId || wideId) === wideId)
+          .sort((a, b) => (b.createdAt?.getTime() || 0) - (a.createdAt?.getTime() || 0))
+          .map((e) => ({ executionId: e.id, workflowId: wideId, status }))[0]
+      const found =
+        pick(runningResp?.data?.items as unknown[] | undefined, 'running') ||
+        pick(pausedResp?.data?.items as unknown[] | undefined, 'paused')
+      // 本端已在跑的同一个执行不需要「后台」身份
+      const local = get().runningExecutionId
+      set({ observedRun: found && found.executionId !== local ? found : null })
+    } catch (error) {
+      if (seq === observedRunSeq) set({ observedRun: null })
+      console.error('Failed to observe running executions', error)
+    }
+  },
+
+  clearObservedRun: (executionId) => {
+    const cur = get().observedRun
+    if (!cur) return
+    if (executionId && cur.executionId !== executionId) return
+    set({ observedRun: null })
   },
 
   loadExecutions: async (workflowId) => {
@@ -378,6 +449,9 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
       isExecuting: true,
       runningExecutionId: id,
       runningWorkflowId: workflowId ? String(workflowId) : null,
+      // 本端已接管运行态：后台反查状态让位给 runningExecutionId（否则同一次执行
+      // 会同时被当成「本端运行」和「后台运行」，胶囊/按钮各显示一份）
+      observedRun: null,
       selectedExecutionId: id,
       executionLog: [],
       logsTotal: 0,
@@ -435,7 +509,17 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
         state.selectedExecution?.id === executionId
           ? { ...state.selectedExecution, status }
           : state.selectedExecution
-      return { executions, selectedExecution }
+      // 后台运行状态跟着状态事件走：终态清理（不留幽灵胶囊），
+      // 暂停/恢复同步成可观测状态（否则会对着已暂停的执行显示「暂停」按钮）
+      let observedRun = state.observedRun
+      if (observedRun?.executionId === executionId) {
+        if (TERMINAL_STATUSES.has(status)) {
+          observedRun = null
+        } else if (status === 'running' || status === 'paused') {
+          observedRun = { ...observedRun, status }
+        }
+      }
+      return { executions, selectedExecution, observedRun }
     })
   },
 
@@ -525,6 +609,32 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
   },
   }
 })
+
+/**
+ * 当前「可观测的运行中执行」（胶囊 / 暂停·终止按钮 / 运行按钮锁定的唯一依据）。
+ *
+ * 优先级：本端发起的运行（runningExecutionId）> 后台反查到的执行（observedRun）。
+ * 两者都要叠加流水线归属：A 流水线在跑时打开 B 画布，B 不应显示任何运行入口
+ *（归属未知（null）只认本端那条，视为「当前画布」以向后兼容）。
+ */
+export function selectActiveRun(
+  state: Pick<ExecutionState, 'runningExecutionId' | 'runningWorkflowId' | 'observedRun'>,
+  workflowId?: string | number | null,
+): { id: string; status: string; local: boolean } | null {
+  const wfId =
+    workflowId === undefined || workflowId === null || workflowId === '' ? null : String(workflowId)
+  const ownWorkflow = (owner: string | null | undefined) =>
+    !owner || !wfId || String(owner) === wfId
+
+  const { runningExecutionId, runningWorkflowId, observedRun } = state
+  if (runningExecutionId && ownWorkflow(runningWorkflowId)) {
+    return { id: runningExecutionId, status: 'running', local: true }
+  }
+  if (observedRun && ownWorkflow(observedRun.workflowId)) {
+    return { id: observedRun.executionId, status: observedRun.status, local: false }
+  }
+  return null
+}
 
 function normalizeMetadata(value: unknown): Record<string, unknown> | undefined {
   if (!value) return undefined

@@ -3,7 +3,8 @@
 // 事故现场：跑到第 3 分钟想回去改参数 → 点执行上下文条的 ×（返回编辑态）→
 // 暂停/终止按钮随之消失、顶栏「当前执行」也消失，任务仍在烧卡却没有任何入口停下。
 // 修法：暂停/终止与「执行中 #id」绑定 runningExecutionId（本端运行中的执行），
-// 而不是「选中的执行」。
+// 而不是「选中的执行」。后续补强：CLI / 另一台设备发起的执行由执行列表反查成
+// observedRun，同样要有「执行中 #id」入口（否则他端任务既看不见也停不下来）。
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
@@ -54,6 +55,7 @@ function resetExecutionStore() {
     selectedExecution: null,
     executions: [],
     executionsTotal: 0,
+    observedRun: null,
   })
 }
 
@@ -125,6 +127,60 @@ describe('ExecutionContextBar 后台运行中入口', () => {
     await view.unmount()
   })
 
+  it('后台运行（他端发起，observedRun）→ 同样渲染「执行中 #id」入口', async () => {
+    useExecutionStore.setState({
+      observedRun: { executionId: '2160', workflowId: '113', status: 'running' },
+    })
+    const view = await render(
+      React.createElement(ExecutionContextBar, {
+        workflowId: '113',
+        open: false,
+        onOpenChange: () => {},
+      }),
+    )
+
+    expect(view.text(), 'CLI 起的执行也必须可见').toContain('执行中 #2160')
+    const chip = [...view.container.querySelectorAll('button')].find((b) =>
+      (b.textContent || '').includes('#2160'),
+    )
+    expect(chip, '后台运行胶囊应可点击（进入后可暂停/终止）').toBeTruthy()
+    await act(async () => {
+      chip.click()
+    })
+    expect(selectionSpies.select).toHaveBeenCalledWith('2160')
+    await view.unmount()
+  })
+
+  it('后台运行已暂停 → 胶囊文案是「已暂停」', async () => {
+    useExecutionStore.setState({
+      observedRun: { executionId: '2161', workflowId: '113', status: 'paused' },
+    })
+    const view = await render(
+      React.createElement(ExecutionContextBar, {
+        workflowId: '113',
+        open: false,
+        onOpenChange: () => {},
+      }),
+    )
+    expect(view.text()).toContain('已暂停 #2161')
+    await view.unmount()
+  })
+
+  it('别的流水线的后台运行 → 本流水线不显示', async () => {
+    useExecutionStore.setState({
+      observedRun: { executionId: '2199', workflowId: '999', status: 'running' },
+    })
+    const view = await render(
+      React.createElement(ExecutionContextBar, {
+        workflowId: '113',
+        open: false,
+        onOpenChange: () => {},
+      }),
+    )
+    expect(view.text()).not.toContain('#2199')
+    await view.unmount()
+  })
+
   it('别的流水线在跑 → 本流水线的上下文条不出现该入口（避免把画布拽到别的流水线）', async () => {
     useExecutionStore.setState({
       isExecuting: true,
@@ -160,6 +216,17 @@ describe('resolveRunControl：运行控制目标跟随 runningExecutionId', () =
     expect(
       resolveRunControl({ runningExecutionId: '77', selectedExecutionId: '12', selectedStatus: 'success' }),
     ).toEqual({ id: '77', status: 'running' })
+  })
+
+  it('后台运行目标带状态（他端 paused → 显示「恢复」而不是「暂停」）', () => {
+    expect(
+      resolveRunControl({
+        runningExecutionId: '2160',
+        runningStatus: 'paused',
+        selectedExecutionId: null,
+        selectedStatus: undefined,
+      }),
+    ).toEqual({ id: '2160', status: 'paused' })
   })
 
   it('没有运行中执行时回退到选中执行（刷新后 paused 执行仍可恢复）', () => {

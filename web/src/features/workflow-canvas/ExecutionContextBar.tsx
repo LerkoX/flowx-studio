@@ -2,7 +2,7 @@ import { useEffect } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { ChevronDown, Pencil, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { useExecutionStore } from '@/stores/executionStore'
+import { useExecutionStore, selectActiveRun } from '@/stores/executionStore'
 import { selectExecutionAndSync } from './executionSelection'
 import i18n from '@/i18n'
 
@@ -24,6 +24,7 @@ export default function ExecutionContextBar({
   const selectedExecutionId = useExecutionStore((s) => s.selectedExecutionId)
   const runningExecutionId = useExecutionStore((s) => s.runningExecutionId)
   const runningWorkflowId = useExecutionStore((s) => s.runningWorkflowId)
+  const observedRun = useExecutionStore((s) => s.observedRun)
   const selectedExecution = useExecutionStore((s) => s.selectedExecution)
   const loadingHistory = useExecutionStore((s) => s.loadingHistory)
   const loadingSelected = useExecutionStore((s) => s.loadingSelected)
@@ -52,12 +53,15 @@ export default function ExecutionContextBar({
 
   // 本端仍有运行中的执行、但当前已退出回放态（未选中）：常驻「执行中 #id」胶囊，
   // 一点回到该执行——否则退出回放态后界面上没有任何运行中的标识，也找不到入口
-  // 停下还在烧卡的任务（ux A-2）
-  const backgroundRunId =
-    runningExecutionId && runningExecutionId !== selectedExecutionId &&
-    (!runningWorkflowId || !workflowId || String(runningWorkflowId) === String(workflowId))
-      ? runningExecutionId
-      : null
+  // 停下还在烧卡的任务（ux A-2）。
+  // 除了本端发起的运行，也覆盖「后台运行」（CLI / 另一台设备发起，由执行列表
+  // 反查得到）：他端跑起来的任务同样得看得见、停得下来
+  const activeRun = selectActiveRun(
+    { runningExecutionId, runningWorkflowId, observedRun },
+    workflowId,
+  )
+  const backgroundRunId = activeRun && activeRun.id !== selectedExecutionId ? activeRun.id : null
+  const backgroundRunStatus = activeRun?.status
 
   // 下拉滚动到底时懒加载下一页执行历史（store 内部有并发与越页保护）
   const handleListScroll = (e: React.UIEvent<HTMLDivElement>) => {
@@ -134,8 +138,8 @@ export default function ExecutionContextBar({
                        hover:bg-cyan-400/20 transition-colors"
             title={t('canvas.selectExecution')}
           >
-            <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
-            {t('canvas.executing')} #{backgroundRunId}
+            <span className={`w-1.5 h-1.5 rounded-full ${backgroundRunStatus === 'paused' ? 'bg-violet-400' : 'bg-cyan-400 animate-pulse'}`} />
+            {backgroundRunStatus === 'paused' ? t('canvas.paused') : t('canvas.executing')} #{backgroundRunId}
           </button>
         )}
       </div>

@@ -17,7 +17,7 @@ import TerminalNode from '@/components/TerminalNode'
 import GradientEdge from '@/components/GradientEdge'
 import { autoLayout, type LayoutDegradedReason } from './AutoLayout'
 import { useWorkflowStore } from '@/stores/workflowStore'
-import { useExecutionStore } from '@/stores/executionStore'
+import { useExecutionStore, selectActiveRun } from '@/stores/executionStore'
 import { syncCanvasStatusesFromExecutionNodes, selectExecutionAndSync } from './executionSelection'
 import { useIsMobile } from '@/hooks/useMediaQuery'
 import { parseWorkflowGraph, parseParamSources, type ParsedGroup } from '@/utils/mermaidParser'
@@ -384,11 +384,15 @@ function WorkflowCanvasInner({
   const runningExecutionId = useExecutionStore((s) => s.runningExecutionId)
   const runningWorkflowId = useExecutionStore((s) => s.runningWorkflowId)
   const selectedExecutionYaml = useExecutionStore((s) => s.selectedExecutionYaml)
-  // 后台运行指示：本端有运行中的执行、但当前未选中任何执行（编辑态）。
-  // 只在它属于当前流水线时展示，避免点进去把画布拽到别的流水线（ux A-2）
-  const showBackgroundRun =
-    !!runningExecutionId &&
-    (!runningWorkflowId || !currentWorkflow || String(runningWorkflowId) === String(currentWorkflow.id))
+  const observedRun = useExecutionStore((s) => s.observedRun)
+  // 后台运行指示：有存活执行（本端发起的，或按执行列表反查到的他端运行）、
+  // 但当前未选中任何执行（编辑态）。只在它属于当前流水线时展示，
+  // 避免点进去把画布拽到别的流水线（ux A-2）
+  const activeRun = selectActiveRun(
+    { runningExecutionId, runningWorkflowId, observedRun },
+    currentWorkflow?.id,
+  )
+  const showBackgroundRun = !!activeRun && activeRun.id !== selectedExecutionId
 
   // 编辑态补充：拉最近一次成功执行的节点输出（metadata 扁平点键还原），
   // 经 data.lastOutputs 下发给 GlowNode，widget 的 paramSources.runtimeValue
@@ -1274,7 +1278,13 @@ function WorkflowCanvasInner({
     if (rawId === undefined || rawId === null) return false
     const s = useExecutionStore.getState()
     const id = String(rawId)
-    return id === s.runningExecutionId || id === s.selectedExecutionId
+    return (
+      id === s.runningExecutionId ||
+      id === s.selectedExecutionId ||
+      // 后台运行（他端发起）：收尾/暂停/恢复事件同样要写回，
+      // 否则 observedRun 永远停在 running，胶囊变幽灵（更新执行状态即清空）
+      id === s.observedRun?.executionId
+    )
   }
   useEventStream('/api/v1/events', (type, data) => {
     if (type === 'workflow.updated') {
@@ -1687,17 +1697,17 @@ function WorkflowCanvasInner({
           {/* 未选中任何执行（编辑态）但本端仍有运行中的执行：常驻「执行中 #id」胶囊，
               点击回到该执行——退出回放态后仍能看到/停下后台任务（ux A-2）。
               跨流水线的运行不在这里出现，避免点进去把本画布拽到别的流水线 */}
-          {!selectedExecutionId && showBackgroundRun && (
+          {!selectedExecutionId && showBackgroundRun && activeRun && (
             <button
               onClick={() => {
-                void selectExecutionAndSync(runningExecutionId!)
+                void selectExecutionAndSync(activeRun.id)
               }}
               className="flex-shrink-0 text-xs px-1.5 py-0.5 rounded font-mono
                          bg-cyan-400/10 text-cyan-300 border border-cyan-400/20
                          hover:bg-cyan-400/20 transition-colors cursor-pointer animate-pulse"
               title={t('canvas.selectExecution')}
             >
-              {t('canvas.executing')} #{runningExecutionId}
+              {`${activeRun.status === 'paused' ? t('canvas.paused') : t('canvas.executing')} #${activeRun.id}`}
             </button>
           )}
         </div>

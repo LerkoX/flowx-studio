@@ -1,7 +1,12 @@
-// @ts-nocheck — 回归测试：运行按钮状态语义（完全开放）。
-// 编辑态（未选中执行）**总是可点**：不受全局 isExecuting、也不受本流水线/别的
-// 流水线存活执行（running/paused）影响——同流水线允许多次并发发起。
-// 运行态只跟随「选中执行自身的状态」：选中正在运行的执行才禁用并转圈。
+// @ts-nocheck — 回归测试：运行按钮状态语义。
+//
+// 编辑态（未选中执行）：
+// - 本流水线**没有**存活执行 → 可点（全新运行）
+// - 本流水线**有**存活执行（本端发起，或 CLI / 另一台设备发起而被反查出来）
+//   → 禁用：否则一点就能再堆一串并发执行，而那恰恰是最需要「先停下来」的场景。
+//   入口仍是执行上下文条的「执行中 #id」胶囊（可进入并暂停/终止）
+// - 别的流水线在跑 → 不影响本流水线按钮
+// 回放态：跟随选中执行自身的状态。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
@@ -146,21 +151,21 @@ describe('WorkflowCanvasPage 运行按钮状态（编辑态完全开放）', () 
     expect(btn.disabled).toBe(false)
   })
 
-  it('编辑态：本流水线有 running 执行时按钮仍可点、不转圈（没选中就不锁）', async () => {
-    setServerExecutions([{ id: '582', status: 'running' }])
+  it('编辑态：本流水线有 running 执行（CLI/他端发起，反查得到）时按钮禁用并转圈', async () => {
+    setServerExecutions([{ id: '582', workflow_id: 113, status: 'running' }])
     await renderPage()
     const btn = findRunButton(container)
-    expect(btn.disabled, '编辑态不得被存活执行锁死').toBe(false)
-    expect(btn.querySelector('svg.animate-spin')).toBeFalsy()
+    expect(btn.disabled, '本流水线已有存活执行，不得再点出并发执行').toBe(true)
+    expect(btn.querySelector('svg.animate-spin'), '显示「执行中」').toBeTruthy()
   })
 
-  it('编辑态：本流水线有 paused 执行时按钮同样可点', async () => {
-    setServerExecutions([{ id: '582', status: 'paused' }])
+  it('编辑态：本流水线有 paused 执行时按钮同样禁用（可先恢复或终止）', async () => {
+    setServerExecutions([{ id: '582', workflow_id: 113, status: 'paused' }])
     await renderPage()
-    expect(findRunButton(container).disabled).toBe(false)
+    expect(findRunButton(container).disabled).toBe(true)
   })
 
-  it('编辑态：本端已发起过运行（isExecuting 为 true）也不锁按钮', async () => {
+  it('编辑态：本端已发起过运行（runningExecutionId 属于本流水线）时按钮禁用', async () => {
     useExecutionStore.setState({
       isExecuting: true,
       runningExecutionId: '700',
@@ -168,8 +173,8 @@ describe('WorkflowCanvasPage 运行按钮状态（编辑态完全开放）', () 
     })
     await renderPage()
     const btn = findRunButton(container)
-    expect(btn.disabled, '编辑态只认选中执行，不认全局运行态').toBe(false)
-    expect(btn.querySelector('svg.animate-spin')).toBeFalsy()
+    expect(btn.disabled, '编辑态有存活执行时不放行新的运行').toBe(true)
+    expect(btn.querySelector('svg.animate-spin')).toBeTruthy()
   })
 
   it('编辑态：别的流水线在跑不影响本流水线按钮', async () => {

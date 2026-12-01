@@ -6,11 +6,12 @@ import WorkflowCanvas, { flushNodeParamsPersist } from '@/features/workflow-canv
 import WorkflowConfigPanel from '@/features/workflow-canvas/WorkflowConfigPanel'
 import ExecutionContextBar from '@/features/workflow-canvas/ExecutionContextBar'
 import ExecutionNodesPanel from '@/features/workflow-canvas/ExecutionNodesPanel'
+import AnimatedTabContent from '@/features/workflow-canvas/AnimatedTabContent'
 import { selectExecutionAndSync } from '@/features/workflow-canvas/executionSelection'
 import LogViewer from '@/components/LogViewer'
 import { useAppStore } from '@/stores/appStore'
 import { useWorkflowStore, flushParamPanelEdits } from '@/stores/workflowStore'
-import { useExecutionStore } from '@/stores/executionStore'
+import { useExecutionStore, selectActiveRun } from '@/stores/executionStore'
 import { runWorkflow, continueExecution, pauseExecution, resumeExecution, cancelExecution, getWorkflow } from '@/services/workflowService'
 import { parseNodeRefs } from '@/utils/mermaidParser'
 import { useIsMobile } from '@/hooks/useMediaQuery'
@@ -47,14 +48,20 @@ const playbackTabs: { key: PlaybackTab; labelKey: string }[] = [
  */
 export function resolveRunControl(input: {
   runningExecutionId: string | null
+  // 运行中执行的状态：后台运行（他端发起）可能是 paused（此时要显示「恢复」）。
+  // 本端发起的运行没有单独状态时按 running 兜底
+  runningStatus?: string
   selectedExecutionId: string | null
   selectedStatus?: string
 }): { id: string | null; status?: string } {
-  const { runningExecutionId, selectedExecutionId, selectedStatus } = input
+  const { runningExecutionId, runningStatus, selectedExecutionId, selectedStatus } = input
   if (runningExecutionId) {
     return {
       id: runningExecutionId,
-      status: runningExecutionId === selectedExecutionId ? selectedStatus ?? 'running' : 'running',
+      status:
+        runningExecutionId === selectedExecutionId
+          ? selectedStatus ?? runningStatus ?? 'running'
+          : runningStatus ?? 'running',
     }
   }
   return { id: selectedExecutionId, status: selectedStatus }
@@ -70,6 +77,8 @@ export default function WorkflowCanvasPage() {
   const setCurrentWorkflow = useWorkflowStore((s) => s.setCurrentWorkflow)
   // 不订阅 params：运行参数在 handleRun 里从 store 实时读（冲刷完 Param 面板才取）
   const runningExecutionId = useExecutionStore((s) => s.runningExecutionId)
+  const runningWorkflowId = useExecutionStore((s) => s.runningWorkflowId)
+  const observedRun = useExecutionStore((s) => s.observedRun)
   const selectedExecutionId = useExecutionStore((s) => s.selectedExecutionId)
   const selectedExecution = useExecutionStore((s) => s.selectedExecution)
   const selectedExecutionYaml = useExecutionStore((s) => s.selectedExecutionYaml)
@@ -89,6 +98,19 @@ export default function WorkflowCanvasPage() {
   const isPlayback = !!selectedExecutionId
   const tabs = isPlayback ? playbackTabs : editingTabs
 
+  // 当前模式的合法 tab：**渲染期归一化**，不做「先渲染非法组合、effect 里再纠正」。
+  // 两步提交会让 tab 内容容器的 key 连续变两次（editing-params → playback-params →
+  // playback-logs），中间那个 key 会被 AnimatePresence 记成「退出中」并卡死，
+  // 内容区就永久停在旧内容上（真机事故：直接按 URL 进入回放态后「日志」高亮、
+  // 内容仍是「流水线参数」）。state 本身保留记忆：回到该模式时仍回到上次看的 tab
+  const activeTab: TabType = isPlayback
+    ? tab === 'params'
+      ? 'logs'
+      : tab
+    : tab === 'logs' || tab === 'nodes'
+      ? 'params'
+      : tab
+
   // 回放态下图中尚未执行的节点（YAML Nodes 键即图节点 ID）。
   // 优先基于该执行的快照 YAML 判定（执行实例与模板解耦后，快照才是
   // 该执行的图真相）；无快照的旧执行回退用模板
@@ -103,17 +125,25 @@ export default function WorkflowCanvasPage() {
     return Object.keys(refs).filter((id) => !executed.has(id))
   }, [isPlayback, selectedExecutionYaml, currentWorkflow?.yamlConfig, executionNodes])
 
+  // 本流水线当前「可观测的运行中执行」：本端发起的优先，其次是按执行列表反查到的
+  // 他端运行（CLI / 另一台设备）。跨流水线的运行不算，避免 A 在跑时锁死 B 的画布
+  const activeRun = selectActiveRun(
+    { runningExecutionId, runningWorkflowId, observedRun },
+    routeWorkflowId ?? currentWorkflow?.id,
+  )
+
   // 运行按钮三态：
-  // - 未选中执行（编辑态）：全新运行，**总是可点**
+  // - 编辑态：本流水线没有存活执行时**可点**；已有存活执行（无论谁发起）则禁用，
+  //   否则一点就能再堆一串并发执行——而那恰恰是最需要「先停下来」的场景。
+  //   要再发起就先在上下文条里把正在跑的那个停掉
   // - 选中已结束执行 + 图中有新增节点：续跑该执行
   // - 选中已结束执行 + 无新增节点：禁用（无节点可跑）
   const continueMode = isPlayback && selectedFinished && pendingNodeIds.length > 0
-  // 运行态只跟随**选中执行自身的状态**：编辑态（未选中）不受任何流水线的运行中
-  // 执行影响（同流水线允许多次并发发起）。不要用全局 isExecuting 或探测存活执行
-  // 来禁用，那会让「没选中任何执行也显示运行中」且跨流水线互相牵连
   const selectedRunning = selectedExecution?.status === 'running'
-  const runDisabled = !currentWorkflow || starting || (isPlayback && !continueMode)
-  const runBusy = starting || selectedRunning
+  // 编辑态被存活执行挡住：只有「本流水线」的存活执行才挡（activeRun 已含归属判定）
+  const blockedByActiveRun = !isPlayback && !!activeRun
+  const runDisabled = !currentWorkflow || starting || blockedByActiveRun || (isPlayback && !continueMode)
+  const runBusy = starting || (isPlayback ? selectedRunning : blockedByActiveRun)
 
   // 路由携带工作流 ID：浏览器刷新后内存中的 currentWorkflow 丢失，
   // 此处按 URL 中的 id 重新拉取并恢复，保证刷新后仍停留在流水线内页
@@ -155,6 +185,27 @@ export default function WorkflowCanvasPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedExecutionId])
 
+  // 打开画布 / 切换流水线时反查「本流水线是否有他端发起的存活执行」：
+  // runningExecutionId 只在本浏览器发起运行时写入，不反查的话 CLI / 另一台设备起的
+  // 执行在画布里完全不可见（没有胶囊、没有暂停/终止，运行按钮还能再点出并发执行）
+  useEffect(() => {
+    if (!routeWorkflowId) return
+    void useExecutionStore.getState().syncObservedRun(routeWorkflowId)
+  }, [routeWorkflowId])
+
+  // 页面长时间挂着时执行可能在他端结束，而标签页休眠/SSE 断线会丢掉收尾事件：
+  // 窗口重新可见时再核对一次，避免胶囊永远停在「执行中」
+  useEffect(() => {
+    if (!routeWorkflowId) return
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void useExecutionStore.getState().syncObservedRun(routeWorkflowId)
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [routeWorkflowId])
+
   // 切换流水线时若选中的执行属于其他流水线，退出回放态
   useEffect(() => {
     if (
@@ -165,15 +216,6 @@ export default function WorkflowCanvasPage() {
       selectExecutionAndSync(null)
     }
   }, [routeWorkflowId, selectedExecution?.workflowId])
-
-  // 模式切换时校正 tab：进入回放态默认看日志，回到编辑态默认看参数
-  useEffect(() => {
-    setTab((prev) => {
-      if (isPlayback && prev === 'params') return 'logs'
-      if (!isPlayback && (prev === 'logs' || prev === 'nodes')) return 'params'
-      return prev
-    })
-  }, [isPlayback])
 
   // 前端不提供流水线编辑界面，无 ID 的空画布无意义，重定向回列表页。
   // 重定向判断放在所有 hooks 之后：/canvas 与 /canvas/:id 共用本组件，
@@ -239,7 +281,10 @@ export default function WorkflowCanvasPage() {
   // 状态由 SSE（execution_paused/execution_resumed）回写 selectedExecution.status，
   // 暂停为层边界生效——点击后当前层节点跑完才挂起，按钮先行进入 pending 反馈
   const runControl = resolveRunControl({
-    runningExecutionId,
+    // 后台运行（他端发起）同样是暂停/终止的目标：否则 CLI 起来的任务在画布里
+    // 既看不见也停不下来
+    runningExecutionId: activeRun?.id ?? null,
+    runningStatus: activeRun?.status,
     selectedExecutionId,
     selectedStatus: selectedExecution?.status,
   })
@@ -295,6 +340,9 @@ export default function WorkflowCanvasPage() {
     setCancelPending(true)
     try {
       await cancelExecution(liveExecutionId)
+      // 乐观清理后台运行标记：终止请求已被接受，胶囊应立刻消失；
+      // SSE 的 execution_cancelled 会再兜底一次（status 落终态同样清空）
+      useExecutionStore.getState().clearObservedRun(liveExecutionId)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -320,9 +368,11 @@ export default function WorkflowCanvasPage() {
     ? continueMode
       ? t('canvas.continueExecution')
       : t('canvas.noNewNodes')
-    : runBusy
-      ? t('canvas.executing')
-      : t('canvas.runWorkflow')
+    : blockedByActiveRun && activeRun
+      ? t('canvas.runBlockedByActiveRun', { id: activeRun.id })
+      : runBusy
+        ? t('canvas.executing')
+        : t('canvas.runWorkflow')
   const runButton = currentWorkflow ? (
     isMobile ? (
       <button
@@ -365,7 +415,7 @@ export default function WorkflowCanvasPage() {
     ) : null
 
   const renderTabContent = () => {
-    switch (tab) {
+    switch (activeTab) {
       case 'logs':
         return <LogViewer />
       case 'nodes':
@@ -374,7 +424,7 @@ export default function WorkflowCanvasPage() {
       case 'metadata':
       case 'params':
       default:
-        return <WorkflowConfigPanel view={tab} />
+        return <WorkflowConfigPanel view={activeTab} />
     }
   }
 
@@ -414,7 +464,7 @@ export default function WorkflowCanvasPage() {
             <button
               key={tabItem.key}
               onClick={() => {
-                if (tab === tabItem.key && mobileParamsOpen) {
+                if (activeTab === tabItem.key && mobileParamsOpen) {
                   setMobileParamsOpen(false)
                 } else {
                   setTab(tabItem.key)
@@ -422,7 +472,7 @@ export default function WorkflowCanvasPage() {
                 }
               }}
               className={`flex-1 py-2 text-xs font-medium transition-colors ${
-                tab === tabItem.key && mobileParamsOpen
+                activeTab === tabItem.key && mobileParamsOpen
                   ? 'text-indigo-300'
                   : 'text-white/50'
               }`}
@@ -480,7 +530,7 @@ export default function WorkflowCanvasPage() {
                   {tabs.map((tabItem) => (
                     <TabButton
                       key={tabItem.key}
-                      active={tab === tabItem.key}
+                      active={activeTab === tabItem.key}
                       onClick={() => setTab(tabItem.key)}
                       label={t(tabItem.labelKey)}
                     />
@@ -497,17 +547,12 @@ export default function WorkflowCanvasPage() {
 
                 {/* 面板内容 */}
                 <div className="flex-1 overflow-hidden pb-14">
-                  <AnimatePresence mode="wait">
-                    <motion.div
-                      key={`${isPlayback ? 'playback' : 'editing'}-${tab}`}
-                      initial={{ opacity: 0 }}
-                      animate={{ opacity: 1 }}
-                      exit={{ opacity: 0 }}
-                      className={`h-full ${tab === 'logs' ? 'pb-14' : 'overflow-auto p-4 pb-14'}`}
-                    >
-                      {renderTabContent()}
-                    </motion.div>
-                  </AnimatePresence>
+                  <AnimatedTabContent
+                    contentKey={`${isPlayback ? 'playback' : 'editing'}-${activeTab}`}
+                    className={`h-full ${activeTab === 'logs' ? 'pb-14' : 'overflow-auto p-4 pb-14'}`}
+                  >
+                    {renderTabContent()}
+                  </AnimatedTabContent>
                 </div>
               </motion.div>
           )}
@@ -545,7 +590,7 @@ export default function WorkflowCanvasPage() {
               {tabs.map((tabItem) => (
                 <TabButton
                   key={tabItem.key}
-                  active={tab === tabItem.key}
+                  active={activeTab === tabItem.key}
                   onClick={() => setTab(tabItem.key)}
                   label={t(tabItem.labelKey)}
                 />
@@ -564,17 +609,12 @@ export default function WorkflowCanvasPage() {
 
             {/* 面板内容 */}
             <div className="flex-1 overflow-hidden">
-              <AnimatePresence mode="wait">
-                <motion.div
-                  key={`${isPlayback ? 'playback' : 'editing'}-${tab}`}
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  className={`h-full ${tab === 'logs' ? '' : 'overflow-auto p-4'}`}
-                >
-                  {renderTabContent()}
-                </motion.div>
-              </AnimatePresence>
+              <AnimatedTabContent
+                contentKey={`${isPlayback ? 'playback' : 'editing'}-${activeTab}`}
+                className={`h-full ${activeTab === 'logs' ? '' : 'overflow-auto p-4'}`}
+              >
+                {renderTabContent()}
+              </AnimatedTabContent>
             </div>
           </motion.div>
         )}

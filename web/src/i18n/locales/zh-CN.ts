@@ -125,6 +125,7 @@ export default {
     continueRun: '续跑',
     continueExecution: '续跑选中执行（仅运行新增节点）',
     noNewNodes: '没有可续跑的新节点',
+    runBlockedByActiveRun: '执行中 #{{id}}：先停止当前执行再发起新的运行',
     pauseExecution: '暂停执行（当前层节点完成后生效）',
     resumeExecution: '恢复执行',
     cancelExecution: '终止执行',
