@@ -2,7 +2,7 @@ import { memo, useEffect, useMemo, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { motion } from 'framer-motion'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
-import { ChevronDown, ChevronUp } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronUp } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useIsMobile } from '@/hooks/useMediaQuery'
 import { useExecutionStore } from '@/stores/executionStore'
@@ -45,7 +45,8 @@ interface GlowNodeData {
   paramSources?: Record<string, NodeWidgetParamSource>
   /** 参数写回回调（编辑态提供；回放态缺省，组件进入只读） */
   onParamsChange?: (params: Record<string, string>) => void
-  /** 画布编辑模式标记：false 时节点不可选中、内嵌 UI 不可交互（缺省视为 true） */
+  /** 画布编辑模式标记：false 时节点不可拖动、内嵌 UI 不可交互（缺省视为 true）。
+   *  与「选中」无关——选中态由 xyflow 的 selected prop 传入，预览态同样生效 */
   interactive?: boolean
   /** 编辑态补充：本流水线最近一次成功执行的各节点输出（上游节点ID → 字段 → 值），
    * 供 widget 在无运行实例时解析绑定运行时值（mask-paint 底图、绑上游地址的模型下拉等） */
@@ -66,6 +67,9 @@ interface GlowNodeData {
   executorInstance?: ExecutorInstanceInfo
   /** 输出可能不完整：执行器流被截断（已重挂/补齐）或声明了 extract 却零提取 */
   outputIncomplete?: OutputIncompleteReason
+  /** 节点失败原因（画布按执行节点记录 / SSE 注入）：失败节点卡片直接展示，
+   *  用户不必翻日志才能知道为什么红 */
+  errorMessage?: string
 }
 
 function toWidgetExecution(exec: ExecutionStatus | null): NodeWidgetExecution | null {
@@ -141,6 +145,8 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   const executor = nodeData.executor
   const executorInstance = nodeData.executorInstance
   const outputIncomplete = nodeData.outputIncomplete
+  // 失败原因：只在失败节点上展示（成功/跳过节点的记录里也可能带历史错误文本）
+  const errorMessage = status === 'failed' ? nodeData.errorMessage?.trim() || undefined : undefined
   // 预览模式：内嵌 UI 不可交互，且不下发 onParamsChange（组件按契约进入只读）
   const interactive = nodeData.interactive !== false
   const uiWidth = nodeData.ui?.width || 260
@@ -304,6 +310,8 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   return (
     <motion.div
       className="relative"
+      // 选中态标记：单测/自动化（E2E）断言用，不参与样式
+      data-selected={selected ? 'true' : undefined}
       style={leaving ? { pointerEvents: 'none' } : undefined}
       initial={{ scale: 0.85, opacity: 0, y: 10 }}
       animate={leaving ? { scale: 0.6, opacity: 0, y: 8 } : { scale: 1, opacity: pendingDuringRun ? 0.55 : 1, y: 0 }}
@@ -313,16 +321,31 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
           : { type: 'spring', stiffness: 300, damping: 25, mass: 0.8 }
       }
     >
-      {/* 选中高亮发光层 */}
+      {/* 选中态：品牌色描边 + 外发光 + 左上角标。
+          ① 选中是「视图级」反馈，与执行器模式（预览/编辑）无关——两种模式都必须
+             一眼看出谁被选中，否则点击节点完全无反馈（E2E round2）；
+          ② 颜色一律走主题变量（--brand-primary/--brand-secondary/--brand-gradient），
+             dark/light 两套主题下都可见，禁止硬编码色值；
+          ③ 与运行/失败光晕叠加共存（选中不再吃掉状态信号）。 */}
       {selected && (
-        <div
-          className="absolute -inset-[2px] rounded-[22px]"
-          style={{
-            background: `linear-gradient(135deg, ${config.color}60, ${config.color}20)`,
-            opacity: 0.6,
-            filter: 'blur(4px)',
-          }}
-        />
+        <>
+          <div
+            data-testid="glow-node-selected-ring"
+            className="absolute -inset-[3px] rounded-[23px] pointer-events-none"
+            style={{
+              border: '2px solid var(--brand-primary)',
+              boxShadow: '0 0 22px -4px var(--brand-secondary)',
+            }}
+          />
+          <div
+            data-testid="glow-node-selected-badge"
+            className="absolute -top-1.5 -left-1.5 z-10 w-2.5 h-2.5 rounded-full pointer-events-none"
+            style={{
+              background: 'var(--brand-gradient)',
+              boxShadow: '0 0 0 2px var(--node-surface)',
+            }}
+          />
+        </>
       )}
 
       {/* 执行中霓虹描边 + 外层光晕：静态常亮，让运行态在画布上一眼可见。
@@ -348,7 +371,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
           relative rounded-[20px] p-3
           bg-[var(--node-surface)] border border-white/10
           transition-colors duration-300
-          ${selected ? 'border-white/30' : ''}
+          ${selected ? 'border-[color:var(--brand-primary)]' : ''}
           ${hasUI
             ? 'min-w-[140px]'
             : isMobile
@@ -359,15 +382,22 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
           // 带内嵌 UI 组件时按组件尺寸撑开节点卡片（移动端有上限）；
           // 收缩态不固定宽度，卡片回到内容宽度
           ...(hasUI && !collapsed ? { width: widgetWidth + 26 } : {}),
-          boxShadow: selected
-            ? `0 0 20px ${config.color}40, inset 0 1px 0 rgb(var(--color-ink) / 0.05)`
-            : status === 'running'
-              // 静态边缘光：光效层已静态化（无呼吸动画）
-              ? '0 0 44px rgba(34,211,238,0.9), 0 0 92px rgba(34,211,238,0.5), 0 0 144px rgba(168,85,247,0.45), inset 0 1px 0 rgb(var(--color-ink) / 0.05)'
+          // 阴影分层合成：状态光晕（运行/失败）与选中环叠加共存——
+          // 旧实现选中时直接换掉整串阴影，导致选中一个失败/运行中的节点后
+          // 状态信号被吃掉（两套主题下选中环也依赖主题变量而非状态色）
+          boxShadow: [
+            'inset 0 1px 0 rgb(var(--color-ink) / 0.05)',
+            selected ? '0 0 0 1px var(--brand-primary), 0 0 18px -2px var(--brand-secondary)' : '',
+            status === 'running'
+              ? // 静态边缘光：光效层已静态化（无呼吸动画）
+                '0 0 44px rgba(34,211,238,0.9), 0 0 92px rgba(34,211,238,0.5), 0 0 144px rgba(168,85,247,0.45)'
               : status === 'failed'
-                // 失败是终态：静态红光常亮
-                ? '0 0 44px rgba(251,113,133,0.9), 0 0 92px rgba(251,113,133,0.55), inset 0 1px 0 rgb(var(--color-ink) / 0.05)'
-                : 'inset 0 1px 0 rgb(var(--color-ink) / 0.05)',
+                ? // 失败是终态：静态红光常亮
+                  '0 0 44px rgba(251,113,133,0.9), 0 0 92px rgba(251,113,133,0.55)'
+                : '',
+          ]
+            .filter(Boolean)
+            .join(', '),
         }}
       >
         {/* 顶部彩色条 */}
@@ -488,6 +518,10 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                 }}
               >
                 {status === 'running' && <span className="inline-block w-1.5 h-1.5 rounded-full bg-current animate-pulse mr-1" />}
+                {/* 失败节点：状态芯片加⚠图标，与成功/运行态一眼区分（ux B-2） */}
+                {status === 'failed' && (
+                  <AlertTriangle size={isMobile ? 9 : 10} className="inline-block mr-1 -mt-0.5" aria-hidden />
+                )}
                 {status}
               </span>
               {/* 执行器徽章：节点最终跑在哪（docker/local），悬停看镜像/地址/来源 */}
@@ -521,6 +555,22 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                 </span>
               )}
             </div>
+            {/* 失败原因摘要（ux B-2）：截断两行 + title 全文（悬浮看全），
+                与状态芯片的⚠图标一起让用户在 40+ 节点的图里直接看出为什么红，
+                不必先翻日志。颜色走 --status-error（深/浅主题各一套）。 */}
+            {errorMessage && (
+              <div
+                data-testid="glow-node-error"
+                className={`mt-1.5 flex items-start gap-1 rounded-md border border-rose-400/40 bg-rose-400/10
+                            px-1.5 py-1 text-[var(--status-error)]`}
+                title={errorMessage}
+              >
+                <AlertTriangle size={isMobile ? 11 : 12} className="flex-shrink-0 mt-px" aria-hidden />
+                <span className={`line-clamp-2 break-all leading-snug ${isMobile ? 'text-[10px]' : 'text-[11px]'}`}>
+                  {errorMessage}
+                </span>
+              </div>
+            )}
           </div>
 
           {/* 单节点收缩/展开（有可收缩内容时显示）：改变节点尺寸触发画布重排 */}

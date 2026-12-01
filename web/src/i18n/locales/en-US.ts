@@ -169,6 +169,10 @@ export default {
     nodeFilterHint: 'Click a node to filter its logs',
     clearLogFilter: 'Clear log filter',
     filterNodeLogs: 'Filter logs by this node',
+    locateNode: 'Locate node on canvas',
+    locateFailedNode: 'Locate failed node',
+    locate: 'Locate',
+    executionFailedAtNode: 'Execution failed at {{node}}',
   },
   logs: {
     searchPlaceholder: 'Search logs...',

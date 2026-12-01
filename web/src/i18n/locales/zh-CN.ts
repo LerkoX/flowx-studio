@@ -169,6 +169,10 @@ export default {
     nodeFilterHint: '点击节点可过滤该节点的日志',
     clearLogFilter: '清除日志过滤',
     filterNodeLogs: '过滤该节点日志',
+    locateNode: '定位到画布节点',
+    locateFailedNode: '定位失败节点',
+    locate: '定位',
+    executionFailedAtNode: '执行在 {{node}} 失败',
   },
   logs: {
     searchPlaceholder: '搜索日志...',

@@ -19,6 +19,7 @@ import { autoLayout, type LayoutDegradedReason } from './AutoLayout'
 import { useWorkflowStore } from '@/stores/workflowStore'
 import { useExecutionStore, selectActiveRun } from '@/stores/executionStore'
 import { syncCanvasStatusesFromExecutionNodes, selectExecutionAndSync } from './executionSelection'
+import { onCanvasFocus } from './canvasFocus'
 import { useIsMobile } from '@/hooks/useMediaQuery'
 import { parseWorkflowGraph, parseParamSources, type ParsedGroup } from '@/utils/mermaidParser'
 import yaml from 'js-yaml'
@@ -281,6 +282,25 @@ export function syncRuntimeDataForNode(
   return next
 }
 
+/**
+ * 布局结果落地时保留选中态。
+ *
+ * 布局产物（ELK 重排 / 图重新解析）是全新节点对象，`selected` 不在其中：
+ * 直接 setNodes 会把用户刚点中的节点静默取消选中（画布看上去「点了一下又灭了」）。
+ * 这里按 id 把上一份节点的 selected 搬过来；未变化的节点保持原引用，
+ * 避免整图节点对象换代导致 GlowNode 全量重渲染。
+ */
+export function carryNodeSelection(next: Node[], prev: Node[]): Node[] {
+  if (prev.length === 0) return next
+  const selectedIds = new Set(prev.filter((n) => n.selected).map((n) => n.id))
+  if (selectedIds.size === 0) return next
+  return next.map((n) => {
+    const shouldSelect = selectedIds.has(n.id)
+    if (!!n.selected === shouldSelect) return n
+    return { ...n, selected: shouldSelect }
+  })
+}
+
 /** 全表兜底同步（冷路径）：逐节点比引用，只替换真正变化的节点对象 */
 export function syncRuntimeDataForAll(
   nodes: Node[],
@@ -355,7 +375,7 @@ function WorkflowCanvasInner({
   // 请求一次实测重排的信号：入场/退场 stagger 动画期间实测重排被跳过，
   // 动画结束后靠它再触发一次（此时尺寸已稳定，不能只清 key 等状态变化）
   const [layoutEpoch, setLayoutEpoch] = useState(0)
-  const { fitView } = useReactFlow()
+  const { fitView, setCenter, getZoom } = useReactFlow()
   const [, setSelectedNode] = useState<string | null>(null)
   // 精确选择器订阅：避免 store 中无关字段变化触发整个画布重渲染
   const currentWorkflow = useWorkflowStore((s) => s.currentWorkflow)
@@ -633,9 +653,10 @@ function WorkflowCanvasInner({
           nodePrevCompletedAt: curPrevCompletedAt,
           nodeRuntimeData: curRuntimeData,
         } = useWorkflowStore.getState()
-        // 解析完成时刻的最新值：执行器归属与"输出可能不完整"标记
+        // 解析完成时刻的最新值：执行器归属、"输出可能不完整"标记与失败原因
         const curExecutorInfo = executorInfoRef.current
         const curIncomplete = incompleteRef.current
+        const curNodeErrors = nodeErrorsRef.current
         // 参数同样取解析完成时刻的最新值：mermaid 解析期间用户可能又改了参数
         // （参数写回不改结构签名，不会取消本次解析，但会更新这两个 ref）
         const curNodeParams = canvasDocRef.current?.nodeParams ?? {}
@@ -665,7 +686,10 @@ function WorkflowCanvasInner({
               params: curNodeParams[n.id],
               paramSources: curParamSources[n.id],
               ...executorFieldsFor(n.id, curExecutorInfo, curIncomplete),
-              // 非编辑（预览）模式：节点不可选中、内嵌 UI 不可交互
+              // 失败原因（无记录时为 undefined，卡片据此决定是否渲染错误摘要）
+              errorMessage: curNodeErrors[n.id],
+              // 非编辑（预览）模式：节点不可拖动、内嵌 UI 不可交互
+              // （选中不受影响：选中是视图反馈，两种模式都要能高亮）
               interactive: modeRef.current === 'edit',
               onParamsChange: paramsEditable
                 ? (params: Record<string, string>) => handleNodeParamsChange(n.id, params)
@@ -717,8 +741,8 @@ function WorkflowCanvasInner({
         const hasOverlap = layoutedNodes.some((n) => !isTerminalId(n.id) && prevIds.has(n.id))
 
         if (prevIds.size === 0 || !hasOverlap || (addedNodes.length === 0 && removedNodes.length === 0)) {
-          // 首次加载/整图切换/无增删：全量设置
-          setNodes(layoutedNodes)
+          // 首次加载/整图切换/无增删：全量设置（选中态跨重建保留）
+          setNodes(carryNodeSelection(layoutedNodes, nodesRef.current))
           setEdges(layoutedEdges)
           return
         }
@@ -736,7 +760,12 @@ function WorkflowCanvasInner({
           .filter((e) => removedIds.has(e.source) || removedIds.has(e.target))
           .map((e) => ({ ...e, id: `leaving-${e.id}`, data: { ...e.data, animated: false } }))
 
-        setNodes([...layoutedNodes.filter((n) => !addedIds.has(n.id)), ...removedNodes])
+        setNodes(
+          carryNodeSelection(
+            [...layoutedNodes.filter((n) => !addedIds.has(n.id)), ...removedNodes],
+            nodesRef.current,
+          ),
+        )
         // layoutedEdges 已不含连向被删节点的边（图解析结果），补上 leavingEdges 过渡
         setEdges([
           ...layoutedEdges.filter((e) => !addedIds.has(e.source) && !addedIds.has(e.target)),
@@ -918,7 +947,8 @@ function WorkflowCanvasInner({
             return
           }
           layoutKeyRef.current = measuredSizeKey
-          setNodes(layoutedNodes)
+          // 重排只改 position：选中态必须跟过去，否则「选中 → 展开/收起 → 选中丢失」
+          setNodes(carryNodeSelection(layoutedNodes, nodesRef.current))
           setEdges(layoutedEdges)
         })
         .catch((err) => {
@@ -1129,7 +1159,22 @@ function WorkflowCanvasInner({
   const incompleteRef = useRef<Record<string, OutputIncompleteReason>>({})
   incompleteRef.current = incompleteByNode
 
-  // 增量注入徽章与提示（执行器查询/metadata 晚于图解析到达时生效），
+  // 节点失败原因（ux B-2）：执行节点记录里的 error 文本按 nodeId 归集，
+  // 由下面的注入 effect 写进 node.data.errorMessage，供失败节点卡片直接展示。
+  // 回放态来自快照节点记录；实时运行在 execution.completed 后会重载同样的记录。
+  const executionNodes = useExecutionStore((s) => s.executionNodes)
+  const nodeErrors = useMemo(() => {
+    const out: Record<string, string> = {}
+    for (const n of executionNodes) {
+      const message = n.error?.trim()
+      if (message) out[n.nodeId] = message
+    }
+    return out
+  }, [executionNodes])
+  const nodeErrorsRef = useRef<Record<string, string>>({})
+  nodeErrorsRef.current = nodeErrors
+
+  // 增量注入徽章/提示/失败原因（执行器查询、metadata、失败原因晚于图解析到达时生效），
   // 只改 data 保持 position 不变，避免丢失手动布局。
   // 回包是全新对象，必须按内容比较：否则每次查询都会把所有节点的 data 换代，
   // GlowNode 全量重渲染
@@ -1138,20 +1183,51 @@ function WorkflowCanvasInner({
       let changed = false
       const next = prev.map((n) => {
         const badge = executorFieldsFor(n.id, executorInfo, incompleteByNode)
+        const errorMessage = nodeErrors[n.id]
         const cur = n.data as Record<string, unknown>
         if (
           stringifyUnknown(cur.executor) === stringifyUnknown(badge.executor) &&
           stringifyUnknown(cur.executorInstance) === stringifyUnknown(badge.executorInstance) &&
-          cur.outputIncomplete === badge.outputIncomplete
+          cur.outputIncomplete === badge.outputIncomplete &&
+          cur.errorMessage === errorMessage
         ) {
           return n
         }
         changed = true
-        return { ...n, data: { ...cur, ...badge } }
+        return { ...n, data: { ...cur, ...badge, errorMessage } }
       })
       return changed ? next : prev
     })
-  }, [executorInfo, incompleteByNode, setNodes])
+  }, [executorInfo, incompleteByNode, nodeErrors, setNodes])
+
+  // 节点定位（ux B-2）：右侧「节点」面板 / 失败横幅请求把视野移到某个节点。
+  // 走 canvasFocus 事件通道而不是 useReactFlow 直调——面板在 Provider 外。
+  // 依赖刻意不含 nodes：订阅一次常驻，目标节点从 nodesRef 镜像里取最新值。
+  useEffect(() => {
+    return onCanvasFocus((nodeId) => {
+      const node = nodesRef.current.find((n) => n.id === nodeId)
+      if (!node) return
+      // 同时把该节点设为唯一选中：选中态是「定位成功」的视觉确认
+      setNodes((prev) => {
+        let changed = false
+        const next = prev.map((n) => {
+          const shouldSelect = n.id === nodeId
+          if (!!n.selected === shouldSelect) return n
+          changed = true
+          return { ...n, selected: shouldSelect }
+        })
+        return changed ? next : prev
+      })
+      // 居中：按实测尺寸取中心点（未测量时用节点默认尺寸兜底）；
+      // 已放大的视野保持当前缩放，缩得很小的视野拉到 0.6 以便看清节点内容
+      const width = node.measured?.width ?? 260
+      const height = node.measured?.height ?? 120
+      setCenter(node.position.x + width / 2, node.position.y + height / 2, {
+        zoom: Math.max(getZoom(), 0.6),
+        duration: 500,
+      })
+    })
+  }, [setNodes, setCenter, getZoom])
 
   // 将执行实例 metadata 中的节点输出（扁平点键：GetWeather.city）按节点分发到 nodeRuntimeData，
   // 驱动画布节点的「返回」区域与自定义 UI 组件展示真实数据
@@ -1600,7 +1676,10 @@ function WorkflowCanvasInner({
         maxZoom={2}
         nodesDraggable={mode === 'edit'}
         nodesConnectable={false}
-        elementsSelectable={mode === 'edit'}
+        // 选中恒开（预览态也一样）：选中是**视图级反馈**而非编辑能力——
+        // 预览态禁掉后点节点毫无反应，用户看不出自己点了谁（E2E round2 事故）。
+        // 拖动/连线仍由 nodesDraggable / nodesConnectable 单独门控。
+        elementsSelectable
         // 编辑态禁用退格删除：结构编辑属 YAML 的职责，画布上误按 Backspace
         // 删掉节点/边会造成「画布与 YAML 漂移」（删了没落库、再解析又复活，ux E-5）
         deleteKeyCode={null}

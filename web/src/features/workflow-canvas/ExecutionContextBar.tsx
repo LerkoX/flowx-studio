@@ -1,9 +1,10 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { ChevronDown, Pencil, X } from 'lucide-react'
+import { AlertTriangle, ChevronDown, Crosshair, Pencil, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useExecutionStore, selectActiveRun } from '@/stores/executionStore'
 import { selectExecutionAndSync } from './executionSelection'
+import { requestCanvasFocus } from './canvasFocus'
 import i18n from '@/i18n'
 
 interface ExecutionContextBarProps {
@@ -32,6 +33,8 @@ export default function ExecutionContextBar({
   const executionsTotal = useExecutionStore((s) => s.executionsTotal)
   const loadingMoreExecutions = useExecutionStore((s) => s.loadingMoreExecutions)
   const loadMoreExecutions = useExecutionStore((s) => s.loadMoreExecutions)
+  const executionNodes = useExecutionStore((s) => s.executionNodes)
+  const setLogFilter = useExecutionStore((s) => s.setLogFilter)
 
   useEffect(() => {
     if (workflowId) loadExecutions(workflowId)
@@ -49,6 +52,33 @@ export default function ExecutionContextBar({
 
   const handleExit = async () => {
     await selectExecutionAndSync(null)
+  }
+
+  // 失败可解释（ux B-2）：errorNodeId 与节点记录里的 error 一直拿到却从未渲染，
+  // 用户只能自己在 40+ 节点里找红灯。这里解析出「哪个节点失败、为什么」：
+  // 优先用执行记录里的 errorNodeId；老数据/实时收尾缺该字段时回退到
+  // 第一个 failed 的节点记录（同样能定位）
+  const failed = useMemo(() => {
+    if (!selectedExecutionId) return null
+    const status = (current?.status || '').toLowerCase()
+    if (status !== 'failed') return null
+    const failedNode = current?.errorNodeId
+      ? executionNodes.find((n) => n.nodeId === current.errorNodeId)
+      : executionNodes.find((n) => n.status === 'failed')
+    const nodeId = current?.errorNodeId || failedNode?.nodeId
+    if (!nodeId) return null
+    return {
+      nodeId,
+      nodeName: failedNode?.nodeName || nodeId,
+      message: (failedNode?.error || current?.errorMessage || '').trim() || undefined,
+    }
+  }, [selectedExecutionId, current?.status, current?.errorNodeId, current?.errorMessage, executionNodes])
+
+  // 定位失败节点：画布居中/高亮 + 日志按该节点过滤（复用既有过滤机制，不另造）
+  const handleLocateFailed = () => {
+    if (!failed) return
+    requestCanvasFocus(failed.nodeId)
+    setLogFilter({ nodeFilter: failed.nodeId })
   }
 
   // 本端仍有运行中的执行、但当前已退出回放态（未选中）：常驻「执行中 #id」胶囊，
@@ -143,6 +173,44 @@ export default function ExecutionContextBar({
           </button>
         )}
       </div>
+
+      {/* 失败横幅（ux B-2）：执行失败时直接告知「在哪个节点失败、为什么」，
+          点击「定位」跳到画布该节点并把它设为日志过滤目标。
+          只在选中失败执行时出现（运行中/成功不打扰） */}
+      {failed && (
+        <div
+          data-testid="execution-failure-banner"
+          className="mx-2 mb-2 rounded-lg border border-rose-400/40 bg-rose-400/10 px-2 py-1.5
+                     flex items-start gap-1.5"
+        >
+          <AlertTriangle
+            size={13}
+            className="mt-0.5 flex-shrink-0 text-[var(--status-error)]"
+            aria-hidden
+          />
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] font-medium text-[var(--status-error)] truncate">
+              {t('canvas.executionFailedAtNode', { node: failed.nodeName })}
+            </div>
+            {failed.message && (
+              <div className="text-[11px] text-white/50 truncate" title={failed.message}>
+                {failed.message}
+              </div>
+            )}
+          </div>
+          <button
+            onClick={handleLocateFailed}
+            className="shrink-0 flex items-center gap-1 px-1.5 py-0.5 rounded
+                       text-[11px] text-[var(--status-error)] border border-rose-400/40
+                       hover:bg-rose-400/20 transition-colors"
+            title={t('canvas.locateFailedNode')}
+            aria-label={`${t('canvas.locateFailedNode')}: ${failed.nodeName}`}
+          >
+            <Crosshair size={11} />
+            {t('canvas.locate')}
+          </button>
+        </div>
+      )}
 
       {/* 历史执行下拉列表 */}
       <AnimatePresence>
