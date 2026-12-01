@@ -271,7 +271,6 @@ const ModuleNodeWidgetInner = ({
       // 组件未正确清理时兜底清空容器
       if (hostEl) hostEl.innerHTML = ''
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, retryNonce, active, loader])
 
   // 数据推送：props 内容变化时调用组件的 update()

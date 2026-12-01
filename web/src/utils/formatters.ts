@@ -1,3 +1,10 @@
+/**
+ * 时间/时长格式化的**唯一**实现（画布 DOM 与列表页共用，别在组件里再写一份）。
+ *
+ * 现状：`features/workflow-canvas/**` 里还散着 3 份 `formatDuration`（ExecutionContextBar
+ * / ExecutionNodesPanel / WorkflowConfigPanel）与 2 份 `formatDate`（ExecutionContextBar
+ * / WorkflowConfigPanel）——该目录正被并行分支修改，合并后再改成从这里 import。
+ */
 export function formatDate(date: Date): string {
   return date.toLocaleString('zh-CN', {
     year: 'numeric',

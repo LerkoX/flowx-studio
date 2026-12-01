@@ -27,5 +27,10 @@ export default defineConfig({
     alias: {
       '@': path.resolve(__dirname, './src'),
     },
+    // worktree 里 node_modules 通常是软链（.flowx/worktrees/* 开发流）：
+    // 默认 resolve 会把模块解析到软链的 realpath（主仓目录，位于 vite root 之外），
+    // 于是 elkjs worker 的 `?url` 导入被 `Denied ID` 拒绝，10 个画布套件整体 0 test 假失败。
+    // 打开 preserveSymlinks 后按符号链接路径解析，套件恢复正常；node_modules 是真目录时无副作用。
+    preserveSymlinks: true,
   },
 })

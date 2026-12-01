@@ -5,7 +5,7 @@
 // ① 不在视口附近 → 不挂载 widget，只渲染**等尺寸占位**（尺寸变化会触发画布重排）；
 // ② 进入视口（含 300px 预加载余量）→ 挂载；
 // ③ 滚出视口 → 卸载（widget 的 unmount 清理 rAF/定时器）。
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { act } from 'react'

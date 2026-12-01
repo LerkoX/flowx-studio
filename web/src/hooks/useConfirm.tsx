@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { AlertTriangle } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -26,6 +26,9 @@ export function useConfirm() {
     title: '',
     resolve: null,
   })
+  // 挂起的 Promise resolve 放 ref 里：close 因此不需要把 state 列入依赖
+  // （列 state 会让 close 每次渲染换身份，而 ref 版本语义完全一致）。
+  const resolveRef = useRef<((ok: boolean) => void) | null>(null)
 
   const confirm = useCallback((options: ConfirmOptions): Promise<boolean> => {
     const { confirmBeforeDelete } = useSettingsStore.getState().systemSettings
@@ -33,17 +36,17 @@ export function useConfirm() {
       return Promise.resolve(true)
     }
     return new Promise<boolean>((resolve) => {
+      resolveRef.current = resolve
       setState({ ...options, open: true, resolve })
     })
   }, [])
 
-  const close = useCallback(
-    (ok: boolean) => {
-      state.resolve?.(ok)
-      setState((s) => ({ ...s, open: false, resolve: null }))
-    },
-    [state.resolve]
-  )
+  const close = useCallback((ok: boolean) => {
+    const resolve = resolveRef.current
+    resolveRef.current = null
+    resolve?.(ok)
+    setState((s) => ({ ...s, open: false, resolve: null }))
+  }, [])
 
   const dialog = <ConfirmDialog state={state} onClose={close} />
 
