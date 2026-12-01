@@ -271,6 +271,9 @@ func New() *Server {
 	r := gin.New()
 	r.Use(gin.Recovery())
 	r.Use(corsMiddleware())
+	// API 响应 gzip 协商压缩（只作用于 /api/ 的一次性文本响应，
+	// 静态资源走 staticAssets 自己的预压缩路径）
+	r.Use(gzipMiddleware())
 
 	return &Server{
 		router: r,

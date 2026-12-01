@@ -55,7 +55,10 @@ GET /api/v1/nodes
 | node_type | string | 否 | 按节点类型过滤（code / image） |
 | page | integer | 否 | 页码，默认 1 |
 | page_size | integer | 否 | 每页数量，默认 20 |
+| include_code | boolean | 否 | 是否返回节点代码体（`code`）。默认不返回（列表是摘要视图，代码体动辄几十 KB/条）；需要代码时置 `1`/`true` |
 
+> 注：所有 `/api/` JSON 响应都按 `Accept-Encoding` 协商 gzip（体积 >1KB 且类型为文本类才压），
+> 响应头带 `Vary: Accept-Encoding`；SSE（`/events`、`/executions/:id/stream`）与下载接口不压缩。
 **响应示例**：
 ```json
 {

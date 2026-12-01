@@ -104,8 +104,19 @@ func (s *NodeService) auditRecord(action, resourceID, detail string) {
 	}
 }
 
-// List 获取节点列表
+// List 获取节点列表。列表是「摘要视图」：不回传节点代码体（Code）。
+// 节点代码动辄几十 KB（flowx.json 内联 + 多语言实现），一页 100 条就是近
+// 1MB 的纯文本——列表页与画布都用不到它，需要代码时走 Get/详情接口。
 func (s *NodeService) List(language, tag, search, nodeType string, page, pageSize int) (*model.PaginatedResponse, error) {
+	return s.list(language, tag, search, nodeType, page, pageSize, false)
+}
+
+// ListWithCode 同 List，但保留节点代码体（`?include_code=1` 的逃生口）。
+func (s *NodeService) ListWithCode(language, tag, search, nodeType string, page, pageSize int) (*model.PaginatedResponse, error) {
+	return s.list(language, tag, search, nodeType, page, pageSize, true)
+}
+
+func (s *NodeService) list(language, tag, search, nodeType string, page, pageSize int, withCode bool) (*model.PaginatedResponse, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -159,6 +170,10 @@ func (s *NodeService) List(language, tag, search, nodeType string, page, pageSiz
 			continue
 		}
 		node.Package = nil // 列表接口不回传 flowx.json 包配置，避免负载膨胀
+		if !withCode {
+			// 列裁剪：代码体只在详情接口返回（列表页/画布均不消费）
+			node.Code = ""
+		}
 		nodes = append(nodes, node)
 	}
 

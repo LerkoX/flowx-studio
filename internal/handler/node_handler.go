@@ -43,6 +43,8 @@ func (h *NodeHandler) RegisterRoutes(r *gin.RouterGroup) {
 }
 
 // List 获取节点列表
+// 默认不返回节点代码体（列表/画布不消费，且一页 100 条时体积很大）；
+// `?include_code=1` 保留整份代码，供需要代码的服务端/脚本调用。
 func (h *NodeHandler) List(c *gin.Context) {
 	language := c.Query("language")
 	tag := c.Query("tag")
@@ -51,7 +53,12 @@ func (h *NodeHandler) List(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 
-	resp, err := h.service.List(language, tag, search, nodeType, page, pageSize)
+	listFn := h.service.List
+	if v := strings.ToLower(strings.TrimSpace(c.Query("include_code"))); v == "1" || v == "true" {
+		listFn = h.service.ListWithCode
+	}
+
+	resp, err := listFn(language, tag, search, nodeType, page, pageSize)
 	if err != nil {
 		Error(c, http.StatusInternalServerError, err.Error())
 		return
