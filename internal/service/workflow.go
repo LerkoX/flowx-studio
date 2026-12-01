@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/LerkoX/flowx-studio/internal/runtime"
 	"github.com/LerkoX/flowx-studio/internal/validator"
 	"github.com/LerkoX/flowx/logger"
+	"gopkg.in/yaml.v3"
 )
 
 // WorkflowService 工作流服务
@@ -36,6 +38,9 @@ type WorkflowService struct {
 	logRing   *LogRingBuffer
 	metaMu    sync.Mutex
 	metaCache map[int64]map[string]interface{}
+	// yamlSnapshots yaml 快照服务（workflow 模板 / execution 运行时快照版本链）。
+	// nil 时（旧测试的字面量构造）所有埋点静默跳过不 panic
+	snapshots *SnapshotService
 	// 节点预览来源注册表：节点经 stdout 标记上报帧地址（推理服务 HTTP 端点），
 	// 这里按 execID/nodeID 记录 base/token/jobID（供节点级中断与服务代理解析）；
 	// 帧本体由媒体物化层落盘后经 media 出口供给。瞬态数据：内存态，不落库。
@@ -57,6 +62,7 @@ func NewWorkflowService(database *db.DB, rt *runtime.Adapter, bus *event.Bus, no
 		logRing:     NewLogRingBuffer(1000),
 		metaCache:   make(map[int64]map[string]interface{}),
 		previewSrcs: make(map[string]*previewSource),
+		snapshots:   NewSnapshotService(database),
 	}
 	rt.OnLog(svc.handleLogEntry)
 	// 执行完成时持久化运行时快照（含各节点/步骤状态），供无状态续跑恢复
@@ -76,8 +82,9 @@ func (s *WorkflowService) GetExecutionMedia(execID int64) []MediaItem {
 	return s.mediaCache.Index(execID)
 }
 
-// saveRuntimeSnapshot 在执行完成的 WorkflowFinish 事件内同步保存快照 YAML
-func (s *WorkflowService) saveRuntimeSnapshot(execID int64, snapshotYAML string) {
+// persistRuntimeSnapshot 将快照 YAML 写入 executions.runtime_yaml（仅持久化，
+// 不带快照版本埋点——版本来源由各调用方标注）
+func (s *WorkflowService) persistRuntimeSnapshot(execID int64, snapshotYAML string) {
 	fmt.Printf("[debug] saveRuntimeSnapshot exec=%d len=%d\n", execID, len(snapshotYAML))
 	if snapshotYAML == "" {
 		return
@@ -90,9 +97,42 @@ func (s *WorkflowService) saveRuntimeSnapshot(execID int64, snapshotYAML string)
 	}
 }
 
+// saveRuntimeSnapshot 执行完成（WorkflowFinish）与暂停（WorkflowPaused）的统一
+// 导出回调：持久化 + 快照版本埋点（source=finish）。同内容与 run 时的初始版本
+// 被 sha256 去重吞掉；PauseExecution 的立即导出同样走本函数
+func (s *WorkflowService) saveRuntimeSnapshot(execID int64, snapshotYAML string) {
+	s.persistRuntimeSnapshot(execID, snapshotYAML)
+	s.recordExecutionSnapshot(execID, snapshotYAML, "finish", "")
+}
+
 // SetAudit 注入审计服务（可选）；审计写入失败不影响主流程
 func (s *WorkflowService) SetAudit(a *AuditService) {
 	s.audit = a
+}
+
+// SetSnapshots 注入快照服务（可选，构造时已默认装配）；传 nil 可关闭快照埋点。
+// 生产装配在 NewWorkflowService 内自建（SnapshotService 只依赖 db），
+// cmd 侧无需额外接线；此方法供测试覆盖/禁用。
+func (s *WorkflowService) SetSnapshots(svc *SnapshotService) {
+	s.snapshots = svc
+}
+
+// Snapshots 返回快照服务（未装配时 nil）
+func (s *WorkflowService) Snapshots() *SnapshotService {
+	return s.snapshots
+}
+
+// recordExecutionSnapshot execution 侧快照埋点的统一入口：剥离 runtime 段后
+// 追加版本（单语句自提交）。快照是异步/事件回调里的旁路写入，失败仅记日志，
+// 不阻断执行主流程。
+func (s *WorkflowService) recordExecutionSnapshot(execID int64, snapshotYAML, source, note string) {
+	if s.snapshots == nil || snapshotYAML == "" {
+		return
+	}
+	stripped := runtime.StripRuntimeSections(snapshotYAML)
+	if _, err := s.snapshots.Record(nil, "execution", execID, stripped, source, note); err != nil {
+		log.Printf("[snapshot] record execution %d failed: %v", execID, err)
+	}
 }
 
 // SetExecutors 注入执行器实例服务（可选）；注入后 nodeRef 展开支持
@@ -289,15 +329,31 @@ func (s *WorkflowService) Create(req *model.Workflow) (*model.Workflow, error) {
 		req.Status = "draft"
 	}
 
-	result, err := s.db.Exec(`
+	// INSERT 与首版快照同事务：同成功同失败，不会出现「有 workflow 无快照」的中间态
+	tx, err := s.db.Beginx()
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	result, err := tx.Exec(`
 		INSERT INTO workflows (name, description, intent, yaml_config, status)
 		VALUES (?, ?, ?, ?, ?)
 	`, req.Name, req.Description, req.Intent, req.YAMLConfig, req.Status)
 	if err != nil {
+		tx.Rollback()
 		return nil, fmt.Errorf("failed to create workflow: %w", err)
 	}
 
 	id, _ := result.LastInsertId()
+	if s.snapshots != nil {
+		if _, err := s.snapshots.Record(tx, "workflow", id, req.YAMLConfig, "create", ""); err != nil {
+			tx.Rollback()
+			return nil, fmt.Errorf("failed to record snapshot: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to create workflow: %w", err)
+	}
+
 	req.ID = id
 	// 创建响应同样带内容版本号：客户端创建后立即进入编辑时，首个 PUT 就有乐观锁基线
 	req.Revision = ComputeRevision(req)
@@ -327,32 +383,58 @@ func ComputeRevision(wf *model.Workflow) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// Update 更新工作流
+// Update 更新工作流（source=edit：画布参数写回 / Param 面板 / workflow update）
 func (s *WorkflowService) Update(id int64, req *model.Workflow) error {
+	_, err := s.applyWorkflowUpdate(id, req, "edit", "")
+	return err
+}
+
+// applyWorkflowUpdate 更新工作流的共享实现：Update 与快照撤回（restore）都走这条
+// 路径，仅 source（快照来源标记）与 note 不同——restore 不经过公开 Update 事后改
+// source，保证快照版本链的来源语义准确。
+// 返回 deduped=true 表示内容与最新快照相同、未产生新版本。
+func (s *WorkflowService) applyWorkflowUpdate(id int64, req *model.Workflow, source, note string) (deduped bool, err error) {
 	if err := s.validator.ValidateWorkflow(req); err != nil {
-		return fmt.Errorf("validation failed: %w", err)
+		return false, fmt.Errorf("validation failed: %w", err)
 	}
 
 	// 乐观锁：客户端声明了编辑基线（baseRevision）时必须与当前内容版本一致，
 	// 否则拒绝（防陈旧客户端整量覆盖他端最新修改）；未声明则兼容旧行为直接写。
+	// 仍在事务外先做，行为不变
 	if req.BaseRevision != "" {
 		cur, err := s.Get(id)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if ComputeRevision(cur) != req.BaseRevision {
-			return fmt.Errorf("%w (id=%d)", ErrWorkflowConflict, id)
+			return false, fmt.Errorf("%w (id=%d)", ErrWorkflowConflict, id)
 		}
 	}
 
-	_, err := s.db.Exec(`
+	// UPDATE 与快照追加同事务：yaml 写入与版本记录同成功同失败
+	tx, err := s.db.Beginx()
+	if err != nil {
+		return false, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	if _, err := tx.Exec(`
 		UPDATE workflows SET
 			name = ?, description = ?, intent = ?, yaml_config = ?, status = ?,
 			updated_at = CURRENT_TIMESTAMP
 		WHERE id = ?
-	`, req.Name, req.Description, req.Intent, req.YAMLConfig, req.Status, id)
-	if err != nil {
-		return fmt.Errorf("failed to update workflow: %w", err)
+	`, req.Name, req.Description, req.Intent, req.YAMLConfig, req.Status, id); err != nil {
+		tx.Rollback()
+		return false, fmt.Errorf("failed to update workflow: %w", err)
+	}
+	if s.snapshots != nil {
+		inserted, err := s.snapshots.Record(tx, "workflow", id, req.YAMLConfig, source, note)
+		if err != nil {
+			tx.Rollback()
+			return false, fmt.Errorf("failed to record snapshot: %w", err)
+		}
+		deduped = !inserted
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("failed to update workflow: %w", err)
 	}
 
 	req.ID = id
@@ -362,13 +444,27 @@ func (s *WorkflowService) Update(id int64, req *model.Workflow) error {
 		Data: req,
 	})
 
-	return nil
+	return deduped, nil
 }
 
-// Delete 删除工作流
+// Delete 删除工作流（同事务级联清理该 workflow 的 yaml 快照；
+// executions 从不删除，无需处理其快照）
 func (s *WorkflowService) Delete(id int64) error {
-	_, err := s.db.Exec("DELETE FROM workflows WHERE id = ?", id)
+	tx, err := s.db.Beginx()
 	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	if _, err := tx.Exec("DELETE FROM workflows WHERE id = ?", id); err != nil {
+		tx.Rollback()
+		return fmt.Errorf("failed to delete workflow: %w", err)
+	}
+	if s.snapshots != nil {
+		if _, err := tx.Exec("DELETE FROM workflow_yaml_snapshots WHERE object_type = 'workflow' AND object_id = ?", id); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("failed to delete workflow snapshots: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("failed to delete workflow: %w", err)
 	}
 
@@ -458,7 +554,7 @@ func (s *WorkflowService) ContinueExecution(execID int64, yamlContent string) er
 	if err != nil {
 		return err
 	}
-	if err := s.updateExecutionGraph(execID, yamlContent); err != nil {
+	if err := s.updateExecutionGraph(execID, yamlContent, "continue"); err != nil {
 		return err
 	}
 
@@ -482,7 +578,7 @@ func (s *WorkflowService) UpdateExecutionSnapshot(execID int64, yamlContent stri
 	if err != nil {
 		return err
 	}
-	if err := s.updateExecutionGraph(execID, yamlContent); err != nil {
+	if err := s.updateExecutionGraph(execID, yamlContent, "edit"); err != nil {
 		return err
 	}
 
@@ -530,9 +626,12 @@ func (s *WorkflowService) ResetExecutionFromNode(execID int64, nodeID string) ([
 		return nil, err
 	}
 
-	// 快照持久化：节点运行时状态已清，下次 LoadExecution/前端回放即未执行态
+	// 快照持久化：节点运行时状态已清，下次 LoadExecution/前端回放即未执行态。
+	// 版本埋点 source=reset：reset 本身不改图结构，剥离 runtime 段后与上一版
+	// 同内容，通常被 sha256 去重吞掉
 	if snapshot, err := s.runtime.ExportExecutionConfig(execID); err == nil && snapshot != "" {
-		s.saveRuntimeSnapshot(execID, snapshot)
+		s.persistRuntimeSnapshot(execID, snapshot)
+		s.recordExecutionSnapshot(execID, snapshot, "reset", "")
 	}
 
 	// DB 节点记录重置为 pending（输出/时间/错误清空）
@@ -604,9 +703,443 @@ func (s *WorkflowService) pruneResetNodesMetadata(execID int64, nodeIDs []string
 	}
 }
 
+// ---------- YAML 快照撤回（restore） ----------
+
+// ErrExecutionRunning 执行处于 running/pending/paused 状态，拒绝快照撤回
+var ErrExecutionRunning = fmt.Errorf("execution is running, restore rejected")
+
+// WorkflowRestoreResult workflow 快照撤回结果
+//
+//	ID：workflow id；Revision：本次 restore 产生的新版本号（去重时为 0）
+type WorkflowRestoreResult struct {
+	ID       int64 `json:"id"`
+	Restored bool  `json:"restored"`
+	Deduped  bool  `json:"deduped"`
+	Revision int64 `json:"revision"`
+}
+
+// RestoreWorkflowSnapshot 把 workflow 的 yamlConfig 撤回到指定快照版本。
+// append-only：撤回 = 追加一条 source=restore 的新版本（不物理回滚版本链，
+// "撤回的撤回"天然成立）；其余字段（name/description 等）维持当前值。
+// BaseRevision 用当前 revision 走既有乐观锁：并发编辑时 restore 得到 409
+// 而不是静默覆盖。目标内容与当前一致时去重（不产生新版本，deduped=true）。
+// 旧 YAML 不满足当前校验规则时 restore 失败（与手工粘贴旧 YAML 同语义）。
+func (s *WorkflowService) RestoreWorkflowSnapshot(workflowID int64, revision int64, note string) (*WorkflowRestoreResult, error) {
+	if s.snapshots == nil {
+		return nil, fmt.Errorf("snapshot service not initialized")
+	}
+	wf, err := s.Get(workflowID)
+	if err != nil {
+		return nil, err
+	}
+	target, err := s.snapshots.Get("workflow", workflowID, revision)
+	if err != nil {
+		return nil, err
+	}
+	if note == "" {
+		note = fmt.Sprintf("restored from rev %d", revision)
+	}
+	req := &model.Workflow{
+		Name:         wf.Name,
+		Description:  wf.Description,
+		Intent:       wf.Intent,
+		Status:       wf.Status,
+		YAMLConfig:   target.YAMLContent,
+		BaseRevision: wf.Revision,
+	}
+	deduped, err := s.applyWorkflowUpdate(workflowID, req, "restore", note)
+	if err != nil {
+		return nil, err
+	}
+	result := &WorkflowRestoreResult{ID: workflowID, Restored: true, Deduped: deduped}
+	if !deduped {
+		latest, err := s.snapshots.Latest("workflow", workflowID)
+		if err != nil {
+			return nil, err
+		}
+		result.Revision = latest.Revision
+	}
+	s.auditRecord("restore_workflow_snapshot", fmt.Sprintf("%d", workflowID),
+		fmt.Sprintf("revision=%d new_revision=%d deduped=%v", revision, result.Revision, deduped))
+	return result, nil
+}
+
+// RestoreExecutionResult execution 快照撤回结果
+type RestoreExecutionResult struct {
+	ResetNodes []string `json:"resetNodes"` // 被重置的节点（BFS 序并集）
+	Revision   int64    `json:"revision"`   // 本次 restore 产生的新版本号；去重时为 0
+	Deduped    bool     `json:"deduped"`
+}
+
+// RestoreExecutionSnapshot 把执行实例的运行时快照撤回到指定版本（两步法）：
+// ① 快照写回目标版本；② 变更节点及其下游用既有 ResetFromNode 重置。
+// running/pending/paused 的执行拒绝（ErrExecutionRunning → HTTP 409）。
+// 步骤顺序不可换：先重置（引擎才允许修改这些节点）再 UpdateExecutionConfig 写回目标图。
+// 失败安全性：重置/写回只动内存实例（下次 LoadExecution 自动从 DB 重建，无残留），
+// 持久化阶段一个事务原子生效——任何一步失败 DB 都停在 restore 前状态。
+func (s *WorkflowService) RestoreExecutionSnapshot(execID int64, revision int64, nodeOverride, note string) (*RestoreExecutionResult, error) {
+	if s.snapshots == nil {
+		return nil, fmt.Errorf("snapshot service not initialized")
+	}
+	exec, err := s.GetExecution(execID)
+	if err != nil {
+		return nil, err
+	}
+	// 状态闸门：仅终态可撤回
+	switch exec.Status {
+	case "running", "pending", "paused":
+		return nil, fmt.Errorf("%w (execution %d is %s; paused executions use resume)", ErrExecutionRunning, execID, exec.Status)
+	}
+	if exec.RuntimeYAML == nil || *exec.RuntimeYAML == "" {
+		return nil, fmt.Errorf("execution %d has no runtime snapshot (创建于快照功能上线前)，无法撤回", execID)
+	}
+	target, err := s.snapshots.Get("execution", execID, revision)
+	if err != nil {
+		return nil, err
+	}
+
+	// 去重快路径：目标与当前内容语义等价且未指定 nodeOverride → 无需重置/写回，
+	// 直接返回 deduped（引擎每次 Load 重新生成节点 uuid，走引擎导出的字节级
+	// sha256 去重在 restore 路径永不命中，故用语义等价判定）
+	if nodeOverride == "" && snapshotEquivalent(runtime.StripRuntimeSections(*exec.RuntimeYAML), target.YAMLContent) {
+		s.auditRecord("restore_execution_snapshot", fmt.Sprintf("%d", execID),
+			fmt.Sprintf("revision=%d deduped=true", revision))
+		return &RestoreExecutionResult{ResetNodes: []string{}, Deduped: true}, nil
+	}
+
+	ctx := context.Background()
+	// 从 DB 快照重建实例（DB 快照总是最新的，内存态可随意丢弃 = 天然回滚基础）
+	if err := s.runtime.LoadExecution(ctx, execID, *exec.RuntimeYAML, s.executionMetadataValues(exec)); err != nil {
+		return nil, err
+	}
+
+	// 计算受影响节点集：nodeOverride 时跳过自动计算，直接以该节点为唯一 root
+	var roots []string
+	if nodeOverride != "" {
+		roots = []string{nodeOverride}
+	} else {
+		currentStripped := runtime.StripRuntimeSections(*exec.RuntimeYAML)
+		// target 存储时已剥离 runtime 段（口径见 snapshot.Record 的调用方）
+		roots, err = resetRootsForRestore(currentStripped, target.YAMLContent)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// 逐 root 调引擎重置（幂等：已清态节点重复重置无害），并集按首次出现顺序
+	resetSet := make(map[string]bool, len(roots))
+	var resetNodes []string
+	for _, root := range roots {
+		reset, err := s.runtime.ResetFromNode(ctx, execID, root)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range reset {
+			if !resetSet[id] {
+				resetSet[id] = true
+				resetNodes = append(resetNodes, id)
+			}
+		}
+	}
+
+	// 写回目标图：重置后节点已可修改，engine UpdateConfig 的
+	// "已执行节点不可改/删"限制不再拦截
+	if err := s.runtime.UpdateExecutionConfig(ctx, execID, target.YAMLContent); err != nil {
+		return nil, err
+	}
+
+	// 导出并持久化（一个事务原子生效）
+	snapshot, err := s.runtime.ExportExecutionConfig(execID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to export execution snapshot: %w", err)
+	}
+	if snapshot == "" {
+		return nil, fmt.Errorf("failed to export execution snapshot: empty config")
+	}
+	if note == "" {
+		note = fmt.Sprintf("restored from rev %d", revision)
+	}
+
+	tx, err := s.db.Beginx()
+	if err != nil {
+		return nil, fmt.Errorf("failed to persist restore: %w", err)
+	}
+	if _, err := tx.Exec("UPDATE executions SET runtime_yaml = ? WHERE id = ?", snapshot, execID); err != nil {
+		tx.Rollback()
+		return nil, fmt.Errorf("failed to persist restore: %w", err)
+	}
+	if len(resetNodes) > 0 {
+		placeholders := make([]string, len(resetNodes))
+		args := make([]interface{}, 0, len(resetNodes)+1)
+		args = append(args, execID)
+		for i, id := range resetNodes {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		query := "UPDATE execution_nodes SET status = 'pending', started_at = NULL, completed_at = NULL, duration_ms = NULL, output = NULL, error = NULL WHERE execution_id = ? AND node_id IN (" +
+			strings.Join(placeholders, ",") + ")"
+		if _, err := tx.Exec(query, args...); err != nil {
+			tx.Rollback()
+			return nil, fmt.Errorf("failed to persist restore: %w", err)
+		}
+	}
+	inserted, err := s.snapshots.Record(tx, "execution", execID,
+		runtime.StripRuntimeSections(snapshot), "restore", note)
+	if err != nil {
+		tx.Rollback()
+		return nil, fmt.Errorf("failed to persist restore: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to persist restore: %w", err)
+	}
+
+	// metadata 中被重置节点的输出键清理（独立执行：内部自管 DB 写，
+	// 不纳入上方事务——与 ResetExecutionFromNode 行为一致）
+	s.pruneResetNodesMetadata(execID, resetNodes)
+
+	result := &RestoreExecutionResult{ResetNodes: resetNodes, Deduped: !inserted}
+	if inserted {
+		latest, err := s.snapshots.Latest("execution", execID)
+		if err != nil {
+			return nil, err
+		}
+		result.Revision = latest.Revision
+	}
+
+	s.eventBus.Publish(event.Event{
+		Type: "execution.updated",
+		Data: map[string]interface{}{
+			"execution_id": execID,
+			"workflow_id":  exec.WorkflowID,
+		},
+	})
+	s.auditRecord("restore_execution_snapshot", fmt.Sprintf("%d", execID),
+		fmt.Sprintf("revision=%d new_revision=%d reset=%d deduped=%v", revision, result.Revision, len(resetNodes), result.Deduped))
+	return result, nil
+}
+
+// resetRootsForRestore 计算快照撤回需要重置的节点集合与起点：
+// current/target 两份剥离 runtime 段的快照逐节点比较（去掉 runtime 键后
+// 规范化 JSON 比较），内容有变化的节点为 affected；起点 = affected 中
+// "没有来自其他 affected 节点的入边"者（用 current 侧 Graph 文本解析边集）。
+// 仅存在于 target 的节点不算 affected（当前图中无状态可重置，UpdateConfig
+// 会以未运行节点新增）。Graph 缺失/解析失败返回错误，不退化为全部重置。
+func resetRootsForRestore(currentYAML, targetYAML string) ([]string, error) {
+	curNodes, curGraph, err := parseSnapshotGraph(currentYAML)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse current snapshot: %w", err)
+	}
+	tgtNodes, _, err := parseSnapshotGraph(targetYAML)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse target snapshot: %w", err)
+	}
+
+	var affected []string
+	for id, curDef := range curNodes {
+		tgtDef, ok := tgtNodes[id]
+		if !ok || curDef != tgtDef {
+			affected = append(affected, id)
+		}
+	}
+	if len(affected) == 0 {
+		return nil, nil
+	}
+	sort.Strings(affected)
+
+	edges, err := parseGraphEdges(curGraph)
+	if err != nil {
+		return nil, err
+	}
+	affectedSet := make(map[string]bool, len(affected))
+	for _, id := range affected {
+		affectedSet[id] = true
+	}
+	var roots []string
+	for _, n := range affected {
+		isRoot := true
+		for _, e := range edges {
+			// 来自其他 affected 节点的入边 → 非起点（会被该起点连同下游一起重置）
+			if e.target == n && e.source != n && affectedSet[e.source] {
+				isRoot = false
+				break
+			}
+		}
+		if isRoot {
+			roots = append(roots, n)
+		}
+	}
+	return roots, nil
+}
+
+// parseSnapshotGraph 解析快照 YAML：返回各节点的规范化定义与 Graph 文本。
+// 节点定义按引擎 nodeConfigEqual 的忽略口径规范化：runtime/id/name/description
+// 与步骤 id 不参与比较（运行时重新分配，非用户配置差异），其余键经 JSON
+// 序列化（键序确定）后比较。兼容小写 nodes/graph 键。
+// Graph 缺失或为空 → 错误（撤回需要边集计算重置起点，不能退化）。
+func parseSnapshotGraph(snapshotYAML string) (nodes map[string]string, graph string, err error) {
+	var doc map[string]interface{}
+	if err := yaml.Unmarshal([]byte(snapshotYAML), &doc); err != nil {
+		return nil, "", fmt.Errorf("yaml parse failed: %w", err)
+	}
+	nodesRaw, _ := doc["Nodes"].(map[string]interface{})
+	if nodesRaw == nil {
+		nodesRaw, _ = doc["nodes"].(map[string]interface{})
+	}
+	nodes = make(map[string]string, len(nodesRaw))
+	for id, v := range nodesRaw {
+		obj, ok := v.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		normalized, err := normalizeNodeDef(obj)
+		if err != nil {
+			return nil, "", fmt.Errorf("node %s normalize failed: %w", id, err)
+		}
+		nodes[id] = normalized
+	}
+	if g, _ := doc["Graph"].(string); strings.TrimSpace(g) != "" {
+		graph = g
+	} else if g, _ := doc["graph"].(string); strings.TrimSpace(g) != "" {
+		graph = g
+	} else {
+		return nil, "", fmt.Errorf("snapshot has no (or empty) Graph section")
+	}
+	return nodes, graph, nil
+}
+
+// normalizeNodeDef 节点定义规范化（对齐引擎 nodeConfigEqual 的忽略口径）：
+// 剥离 runtime/id/name/description 与步骤 id 后 marshal 成键序确定的 JSON。
+// 空与 nil 的 config 归一化（引擎 configCanonical 同款：空 map 与缺失等价）。
+func normalizeNodeDef(obj map[string]interface{}) (string, error) {
+	delete(obj, "runtime")
+	delete(obj, "id")
+	delete(obj, "name")
+	delete(obj, "description")
+	if steps, ok := obj["steps"].([]interface{}); ok {
+		for _, s := range steps {
+			if sm, ok := s.(map[string]interface{}); ok {
+				delete(sm, "id")
+			}
+		}
+	}
+	if cfg, ok := obj["config"].(map[string]interface{}); ok && len(cfg) == 0 {
+		delete(obj, "config")
+	}
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// snapshotEquivalent 判断两份剥离 runtime 段的快照是否语义等价（节点集、
+// Graph、其余顶层段均一致）。用于 execution restore 的去重快路径：
+// 引擎每次 Load 都重新生成节点 uuid，导出字节必变，字节级 sha256 去重
+// 在 restore 路径永不命中；语义等价判定才能实现契约的
+// "目标内容 == 当前内容 → 不产生新版本"。
+func snapshotEquivalent(currentYAML, targetYAML string) bool {
+	curNodes, curGraph, err := parseSnapshotGraph(currentYAML)
+	if err != nil {
+		return false
+	}
+	tgtNodes, tgtGraph, err := parseSnapshotGraph(targetYAML)
+	if err != nil {
+		return false
+	}
+	if curGraph != tgtGraph || len(curNodes) != len(tgtNodes) {
+		return false
+	}
+	for id, def := range curNodes {
+		if tgtNodes[id] != def {
+			return false
+		}
+	}
+	// 其余顶层段（Param/Executors/Name/Version 等）规范化比较
+	curTop, err := topLevelWithout(currentYAML, "Nodes", "Graph", "nodes", "graph")
+	if err != nil {
+		return false
+	}
+	tgtTop, err := topLevelWithout(targetYAML, "Nodes", "Graph", "nodes", "graph")
+	if err != nil {
+		return false
+	}
+	return curTop == tgtTop
+}
+
+// topLevelWithout 解析 YAML 并返回去掉指定顶层键后的规范化 JSON
+func topLevelWithout(snapshotYAML string, without ...string) (string, error) {
+	var doc map[string]interface{}
+	if err := yaml.Unmarshal([]byte(snapshotYAML), &doc); err != nil {
+		return "", err
+	}
+	for _, k := range without {
+		delete(doc, k)
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// graphEdge mermaid 迁移边的有向边（source → target）
+type graphEdge struct {
+	source string
+	target string
+}
+
+// parseGraphEdges 从 Graph 文本（stateDiagram-v2 / flowchart）解析迁移边集。
+// 非迁移行（stateDiagram-v2 头、subgraph/end、注释）跳过；行内 label/装饰剥离。
+// 仅当文本非空时调用（空 Graph 已在上游拒绝）。
+func parseGraphEdges(graphText string) ([]graphEdge, error) {
+	var edges []graphEdge
+	for _, line := range strings.Split(graphText, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "%%") {
+			continue
+		}
+		idx := strings.Index(trimmed, "-->")
+		if idx < 0 {
+			continue
+		}
+		source := stripMermaidID(strings.TrimSpace(trimmed[:idx]))
+		rest := strings.TrimSpace(trimmed[idx+3:])
+		// flowchart 管道标签 -->|label| B
+		if strings.HasPrefix(rest, "|") {
+			if end := strings.Index(rest[1:], "|"); end >= 0 {
+				rest = strings.TrimSpace(rest[1+end+1:])
+			}
+		}
+		// stateDiagram 行尾标签 A --> B: label
+		if ci := strings.Index(rest, ":"); ci >= 0 {
+			rest = strings.TrimSpace(rest[:ci])
+		}
+		target := stripMermaidID(rest)
+		if source == "" || target == "" {
+			continue
+		}
+		edges = append(edges, graphEdge{source: source, target: target})
+	}
+	return edges, nil
+}
+
+// stripMermaidID 剥离节点 ID 的装饰（flowchart 的 A[文本] 形态），
+// 保留终态标记 [*]
+func stripMermaidID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "[*]" {
+		return id
+	}
+	if i := strings.Index(id, "["); i >= 0 {
+		id = strings.TrimSpace(id[:i])
+	}
+	return id
+}
+
 // updateExecutionGraph 续跑/快照更新的公共部分：状态检查 → 读快照与历史 metadata →
 // LoadExecution 重建实例 → 有 yaml 时展开+校验+UpdateConfig 比对更新图 → 持久化新快照。
-func (s *WorkflowService) updateExecutionGraph(execID int64, yamlContent string) error {
+// snapshotSource 为快照版本埋点来源（ContinueExecution=continue / UpdateExecutionSnapshot=edit）
+func (s *WorkflowService) updateExecutionGraph(execID int64, yamlContent, snapshotSource string) error {
 	exec, err := s.GetExecution(execID)
 	if err != nil {
 		return err
@@ -653,9 +1186,11 @@ func (s *WorkflowService) updateExecutionGraph(execID int64, yamlContent string)
 			return err
 		}
 		// 图更新成功后立即持久化新快照：快照是执行实例的单一事实来源，
-		// “改完未跑/运行中途”期间前端渲染与再次续跑都应看到新图
+		// “改完未跑/运行中途”期间前端渲染与再次续跑都应看到新图。
+		// 版本埋点按调用方来源标注（continue/edit）
 		if snapshot, err := s.runtime.ExportExecutionConfig(execID); err == nil && snapshot != "" {
-			s.saveRuntimeSnapshot(execID, snapshot)
+			s.persistRuntimeSnapshot(execID, snapshot)
+			s.recordExecutionSnapshot(execID, snapshot, snapshotSource, "")
 		}
 	}
 	return nil
@@ -908,6 +1443,8 @@ func (s *WorkflowService) runWorkflow(execID int64, wf *model.Workflow) {
 	// 运行中执行的回放画面。完成/暂停时 ExportConfig 仍会覆盖为含节点终态的
 	// 最新快照（现有行为不变）；启动失败/展开失败路径不经过此处，无副作用
 	s.db.Exec("UPDATE executions SET runtime_yaml = ? WHERE id = ?", yamlConfig, execID)
+	// 快照版本埋点（source=run）：执行启动 t=0 冻结初始快照
+	s.recordExecutionSnapshot(execID, yamlConfig, "run", "")
 
 	s.db.Exec("UPDATE executions SET status = ?, started_at = ? WHERE id = ?",
 		"running", startTime, execID)

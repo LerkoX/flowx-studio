@@ -38,6 +38,13 @@ func (h *WorkflowHandler) RegisterRoutes(r *gin.RouterGroup) {
 		workflows.GET("/:id/executors", h.GetWorkflowExecutors)
 		workflows.POST("/:id/run", h.Run)
 		workflows.POST("/:id/mock", h.MockRun)
+
+		// YAML 快照版本链：列表 / 详情 / diff / 撤回（append-only，
+		// 撤回 = 追加一条 source=restore 的新版本）
+		workflows.GET("/:id/snapshots", h.ListWorkflowSnapshots)
+		workflows.GET("/:id/snapshots/:revision", h.GetWorkflowSnapshot)
+		workflows.GET("/:id/snapshots/:revision/diff", h.GetWorkflowSnapshotDiff)
+		workflows.POST("/:id/snapshots/:revision/restore", h.RestoreWorkflowSnapshot)
 	}
 
 	executions := r.Group("/executions")
@@ -60,6 +67,13 @@ func (h *WorkflowHandler) RegisterRoutes(r *gin.RouterGroup) {
 		// 节点级通用服务代理：widget 运行期调用其第三方服务（取资源/发动作），
 		// base 由服务端按节点执行记录解析（防 SSRF），path/method/body 由 widget 自持
 		executions.Any("/:id/nodes/:nodeId/service-proxy", h.NodeServiceProxy)
+
+		// 运行时快照版本链：同构于 workflow 侧；restore 为两步法
+		// （写回目标版本 + 受影响节点及其下游 ResetFromNode，running 拒绝 409）
+		executions.GET("/:id/snapshots", h.ListExecutionSnapshots)
+		executions.GET("/:id/snapshots/:revision", h.GetExecutionSnapshot)
+		executions.GET("/:id/snapshots/:revision/diff", h.GetExecutionSnapshotDiff)
+		executions.POST("/:id/snapshots/:revision/restore", h.RestoreExecutionSnapshot)
 	}
 
 	// 设计期通用服务代理：base 由调用方显式给定（需 Studio 认证）

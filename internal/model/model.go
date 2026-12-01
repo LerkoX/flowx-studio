@@ -397,6 +397,27 @@ type Executor struct {
 	UpdatedAt   time.Time              `json:"updatedAt" db:"updated_at"`
 }
 
+// WorkflowYAMLSnapshot YAML 快照（workflow 模板 / execution 运行时快照通用）。
+// append-only 版本链：撤回 = 追加一条 source=restore 的新版本，不物理回滚。
+type WorkflowYAMLSnapshot struct {
+	ID          int64     `json:"id" db:"id"`
+	ObjectType  string    `json:"objectType" db:"object_type"` // workflow | execution
+	ObjectID    int64     `json:"objectId" db:"object_id"`
+	Revision    int64     `json:"revision" db:"revision"`
+	YAMLContent string    `json:"-" db:"yaml_content"` // 列表接口不返回（大字段），详情接口经独立字段透出
+	YAMLSha256  string    `json:"sha256" db:"yaml_sha256"`
+	Source      string    `json:"source" db:"source"`
+	Note        string    `json:"note,omitempty" db:"note"`
+	SizeBytes   int       `json:"size" db:"size_bytes"`
+	CreatedAt   time.Time `json:"createdAt" db:"created_at"`
+}
+
+// DiffStat 行级 diff 统计
+type DiffStat struct {
+	Added   int `json:"added"`
+	Removed int `json:"removed"`
+}
+
 // PaginatedResponse 分页响应
 type PaginatedResponse struct {
 	Items    interface{} `json:"items"`
