@@ -434,9 +434,26 @@ const ModuleNodeWidgetInner = ({
     ) : null
 
   return (
-    <div className="relative" ref={wrapRef} style={autoHeight ? { width } : { width, height }}>
+    // 宿主容器的 overflow:hidden 是防溢出安全网：节点包 widget 运行时 mount() 会用
+    // cssText 整体覆盖容器内联样式（写入自己的 height:100%/overflow:auto 等），
+    // 所以不能依赖容器自身样式约束内容——内容无论多高都被裁在本卡片声明占位内，
+    // 绝不外溢盖住画布上相邻节点/分组框（真机实测：load-video 声明 620px、实际内容
+    // 1076px，溢出 456px 遮挡下方节点）。autoHeight（height<=0）语义不变：不定高、
+    // 不裁剪，由内容撑开。
+    <div
+      className="relative"
+      ref={wrapRef}
+      style={autoHeight ? { width } : { width, height, overflow: 'hidden' }}
+    >
       {active ? (
-        <div className="flex flex-col gap-1">
+        // 非 autoHeight 时给定高基（height:100% + minHeight:0）：widget 运行时 mount
+        // 会往容器写 height:100%，但百分比高度需要一个显式定高的父级才能解析——
+        // 没有这个定高基时百分比失效，内容按实际高度撑开并外溢（溢出链第 3 层）。
+        // 有了定高基，超高内容在本卡片内部滚动（widget 自带 overflow:auto），而非外溢。
+        <div
+          className="flex flex-col gap-1"
+          style={autoHeight ? undefined : { height: '100%', minHeight: 0 }}
+        >
           {/* 终态空态（失败/取消/跳过/成功无产出）：宿主文案替代插件占位，
               避免插件写死的「等待执行…」与卡片顶部错误摘要矛盾（E2E round4）。
               用户点「显示参数」后空态改为置于插件上方，真相始终在前。 */}
