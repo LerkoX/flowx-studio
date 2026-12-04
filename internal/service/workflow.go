@@ -1191,9 +1191,44 @@ func (s *WorkflowService) updateExecutionGraph(execID int64, yamlContent, snapsh
 		if snapshot, err := s.runtime.ExportExecutionConfig(execID); err == nil && snapshot != "" {
 			s.persistRuntimeSnapshot(execID, snapshot)
 			s.recordExecutionSnapshot(execID, snapshot, snapshotSource, "")
+			s.pruneRemovedNodeRecords(execID, snapshot)
 		}
 	}
 	return nil
+}
+
+// pruneRemovedNodeRecords 清理执行记录里「快照已删除」的节点记录：快照是图定义单一事实来源，
+// 记录里残留 failed/cancelled 会让 continue 把它们当重跑对象但展开时找不到定义 → 整轮失败。
+// 在 updateExecutionGraph 持久化新快照后调用，对比快照 Nodes 键与 DB execution_nodes 集合。
+func (s *WorkflowService) pruneRemovedNodeRecords(execID int64, snapshotYAML string) {
+	var cfg struct {
+		Nodes map[string]interface{} `yaml:"Nodes"`
+	}
+	if err := yaml.Unmarshal([]byte(snapshotYAML), &cfg); err != nil || cfg.Nodes == nil {
+		return // 解析失败跳过清理，不影响主流程
+	}
+	var dbIDs []string
+	if err := s.db.Select(&dbIDs, "SELECT node_id FROM execution_nodes WHERE execution_id = ?", execID); err != nil {
+		return
+	}
+	var removed []string
+	for _, id := range dbIDs {
+		if _, ok := cfg.Nodes[id]; !ok {
+			removed = append(removed, id)
+		}
+	}
+	if len(removed) == 0 {
+		return
+	}
+	query := "DELETE FROM execution_nodes WHERE execution_id = ? AND node_id IN (" + strings.Repeat("?,", len(removed)-1) + "?)"
+	args := []interface{}{execID}
+	for _, id := range removed {
+		args = append(args, id)
+	}
+	if _, err := s.db.Exec(query, args...); err == nil {
+		s.auditRecord("prune_removed_node_records", fmt.Sprintf("%d", execID),
+			fmt.Sprintf("removed=%v", removed))
+	}
 }
 
 // PauseExecution 暂停运行中的执行实例。引擎为层边界暂停：状态立即置为 PAUSED，
