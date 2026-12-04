@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -315,13 +316,16 @@ func newExecutionContinueCmd() *cobra.Command {
 				return fmt.Errorf("--id is required. Run `flowx-studio execution continue --schema` for the parameter contract")
 			}
 			// --from：先把指定节点及其全部下游重置为未执行态，再走正常续跑流程
-			// （可叠加 --file 修改被重置节点的配置，实现「从某节点改参重跑」）
+			// （可叠加 --file 修改被重置节点的配置，实现「从某节点改参重跑」）。
+			// --from 支持多值逗号分隔：--from A,B,C 批量重置（并集去重）。
 			if from != "" {
+				nodeIDs := strings.Split(from, ",")
+				payload := map[string]interface{}{"node_ids": nodeIDs}
 				data, err := do(cmd.Context(), http.MethodPost,
 					"/executions/"+strconv.FormatInt(id, 10)+"/reset-from-node",
-					nil, map[string]interface{}{"node_id": from})
+					nil, payload)
 				if err != nil {
-					return fmt.Errorf("reset from node %s failed: %w", from, err)
+					return fmt.Errorf("reset from nodes %s failed: %w", from, err)
 				}
 				var resetResp struct {
 					ResetNodes []string `json:"resetNodes"`

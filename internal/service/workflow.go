@@ -602,8 +602,16 @@ func (s *WorkflowService) UpdateExecutionSnapshot(execID int64, yamlContent stri
 // （flowx Runtime.ResetFromNode），本层负责快照持久化、execution_nodes
 // 记录重置与 metadata 输出键清理。
 func (s *WorkflowService) ResetExecutionFromNode(execID int64, nodeID string) ([]string, error) {
-	if nodeID == "" {
-		return nil, fmt.Errorf("node id is required")
+	return s.ResetExecutionFromNodes(execID, []string{nodeID})
+}
+
+// ResetExecutionFromNodes 把多个节点及其全部下游重置为未执行态（不运行）：
+// 对每个 nodeID 独立 DFS 收集「该节点+后续」，合并去重（并集去重）——
+// 交叉下游（如 TrLoad 与 TeLoad 都指向 PipeT2I）只重置一次。
+// 单节点列表等价于原 ResetExecutionFromNode。
+func (s *WorkflowService) ResetExecutionFromNodes(execID int64, nodeIDs []string) ([]string, error) {
+	if len(nodeIDs) == 0 {
+		return nil, fmt.Errorf("node ids are required")
 	}
 	exec, err := s.GetExecution(execID)
 	if err != nil {
@@ -621,7 +629,7 @@ func (s *WorkflowService) ResetExecutionFromNode(execID int64, nodeID string) ([
 	if err := s.runtime.LoadExecution(context.Background(), execID, *exec.RuntimeYAML, metadataValues); err != nil {
 		return nil, err
 	}
-	reset, err := s.runtime.ResetFromNode(context.Background(), execID, nodeID)
+	reset, err := s.runtime.ResetFromNodes(context.Background(), execID, nodeIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -661,8 +669,8 @@ func (s *WorkflowService) ResetExecutionFromNode(execID int64, nodeID string) ([
 			"workflow_id":  exec.WorkflowID,
 		},
 	})
-	s.auditRecord("reset_execution_from_node", fmt.Sprintf("%d", execID),
-		fmt.Sprintf("node=%s reset=%d", nodeID, len(reset)))
+	s.auditRecord("reset_execution_from_nodes", fmt.Sprintf("%d", execID),
+		fmt.Sprintf("nodes=%v reset=%d", nodeIDs, len(reset)))
 	return reset, nil
 }
 

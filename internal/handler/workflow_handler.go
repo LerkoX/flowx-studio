@@ -333,7 +333,7 @@ func (h *WorkflowHandler) ContinueExecution(c *gin.Context) {
 }
 
 // ResetExecutionFromNode 把指定节点及其全部下游重置为未执行态（不运行）。
-// POST /executions/:id/reset-from-node，body {"node_id": "B"}；
+// POST /executions/:id/reset-from-node，body {"node_id": "B"} 或 {"node_ids": ["A","B"]}；
 // 之后调 /continue（可带修改后的 yaml）即从该节点开始重跑，上游输出复用。
 func (h *WorkflowHandler) ResetExecutionFromNode(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -343,14 +343,23 @@ func (h *WorkflowHandler) ResetExecutionFromNode(c *gin.Context) {
 	}
 
 	var req struct {
-		NodeID string `json:"node_id"`
+		NodeID  string   `json:"node_id"`
+		NodeIDs []string `json:"node_ids"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.NodeID == "" {
-		Error(c, http.StatusBadRequest, "node_id is required")
+	if err := c.ShouldBindJSON(&req); err != nil {
+		Error(c, http.StatusBadRequest, "node_id or node_ids is required")
+		return
+	}
+	nodeIDs := req.NodeIDs
+	if len(nodeIDs) == 0 && req.NodeID != "" {
+		nodeIDs = []string{req.NodeID}
+	}
+	if len(nodeIDs) == 0 {
+		Error(c, http.StatusBadRequest, "node_id or node_ids is required")
 		return
 	}
 
-	reset, err := h.service.ResetExecutionFromNode(id, req.NodeID)
+	reset, err := h.service.ResetExecutionFromNodes(id, nodeIDs)
 	if err != nil {
 		Error(c, http.StatusBadRequest, err.Error())
 		return

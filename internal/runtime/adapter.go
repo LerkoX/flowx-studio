@@ -264,6 +264,16 @@ func (a *Adapter) ResetFromNode(ctx context.Context, executionID int64, nodeID s
 	return reset, nil
 }
 
+// ResetFromNodes 批量重置多个节点及其全部下游节点为未执行态（并集去重）。
+func (a *Adapter) ResetFromNodes(ctx context.Context, executionID int64, nodeIDs []string) ([]string, error) {
+	id := fmt.Sprintf("exec-%d", executionID)
+	reset, err := a.runtime.ResetFromNodes(ctx, id, nodeIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to reset from nodes %v: %w", nodeIDs, err)
+	}
+	return reset, nil
+}
+
 // ContinueExecution 重新运行已完成的执行实例（配合 UpdateExecutionConfig 追加节点后调用）。
 // 已终结状态的节点跳过，仅执行新增/未运行节点。
 func (a *Adapter) ContinueExecution(ctx context.Context, executionID int64) error {
