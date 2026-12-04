@@ -17,8 +17,8 @@ import (
 // MediaStore 节点媒体产物物化缓存（路线 A：媒体通道统一化）。
 //
 // 设计原则：Studio 只有两条通用通道 ——
-//   1. 节点→Studio 的单向 marker（stdout 标记行，不落日志/metadata）；
-//   2. media 出口（GET /api/v1/media/file?path=...）——唯一 HTTP 媒体出口。
+//  1. 节点→Studio 的单向 marker（stdout 标记行，不落日志/metadata）；
+//  2. media 出口（GET /api/v1/media/file?path=...）——唯一 HTTP 媒体出口。
 //
 // 本模块把 marker 声明的「第三方服务媒体来源」物化（拉取）到磁盘，
 // 使 media 出口能覆盖一切节点媒体（推理服务帧/结果、远程 docker 产物…），
@@ -66,9 +66,11 @@ const (
 	// 物化拉取超时：cpolar 隧道吞吐 ~120KB/s，全尺寸原图（3-4MB）需 ~30s，
 	// 5s 会静默失败导致对比节点原图/结果图都不显示（exec 1024）；放宽到 120s
 	// 只是上限，局域网直连仍是毫秒级完成。
-	mediaStoreFetchTimeout       = 120 * time.Second
-	mediaStoreMaxBytes           = 16 << 20 // 单帧/产物上限 16MB
-	mediaStoreManifest           = "source.json"
+	mediaStoreFetchTimeout = 120 * time.Second
+	// 单帧/产物上限 256MB：H3 五分钟视频普遍 20~30MB，旧值 16MB 会把
+	// 成片物化静默丢弃（exec 2228 的 Shot02/03/05/06 预览丢失事故）。
+	mediaStoreMaxBytes = 256 << 20
+	mediaStoreManifest = "source.json"
 )
 
 // NewMediaStore 创建物化缓存。root 为空时退化为 nil（调用方判空）。
@@ -300,9 +302,9 @@ func (m *MediaStore) Cleanup() {
 		return
 	}
 	type dirInfo struct {
-		path    string
-		size    int64
-		latest  time.Time
+		path   string
+		size   int64
+		latest time.Time
 	}
 	now := time.Now()
 	var dirs []dirInfo

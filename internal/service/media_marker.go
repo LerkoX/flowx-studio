@@ -139,6 +139,9 @@ func (s *WorkflowService) handleMediaMarker(execID int64, nodeID string, v media
 				p, err := s.mediaCache.Materialize(execID, nodeID, v.kind, v.mode, v.name,
 					MediaSource{URL: v.srcURL, Token: v.srcToken, Base: v.base, JobID: v.jobID})
 				if err != nil || p == "" {
+					// 失败必须留痕：静默吞错曾致成片预览无声丢失（exec 2228，16MB 上限）。
+					fmt.Printf("[media] materialize failed exec=%d node=%s kind=%s url=%s err=%v\n",
+						execID, nodeID, v.kind, v.srcURL, err)
 					return
 				}
 				s.publishNodeMedia(execID, nodeID, v.kind, progress, jobID, p)
