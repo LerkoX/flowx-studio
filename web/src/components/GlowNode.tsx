@@ -54,6 +54,9 @@ interface GlowNodeData {
   lastOutputs?: Record<string, Record<string, string>>
   /** 离场标记：节点被外部删除后先播缩小淡出动画，再由画布移除 */
   leaving?: boolean
+  /** 关联高亮压暗：有选中节点时，不在其上下游链路上的节点降低不透明度
+      退到背景（选中节点 ∪ 全祖先 ∪ 全后代保持原样）；无选中时缺省 */
+  flowDimmed?: boolean
   /** 节点运行中推送的实时预览帧（如采样逐帧图像）：透传给自定义 UI 组件
       （props.preview）由其自行渲染；外壳不渲染预览。node_complete 后保留最后一帧
       （帧源有 TTL，过期由组件 onerror 回退），切换/取消选中执行时随运行时数据清除 */
@@ -308,6 +311,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   const hasOutputs = outputs && Object.keys(outputs).length > 0
   const hasDetails = hasInputs || hasOutputs
   const leaving = nodeData.leaving === true
+  const flowDimmed = nodeData.flowDimmed === true
 
   const isHorizontal = nodeData.direction === 'LR'
   const targetPosition = isHorizontal ? Position.Left : Position.Top
@@ -318,9 +322,11 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
       className="relative"
       // 选中态标记：单测/自动化（E2E）断言用，不参与样式
       data-selected={selected ? 'true' : undefined}
+      // 关联高亮压暗标记：同样只供断言（样式走 animate.opacity）
+      data-flow-dimmed={flowDimmed ? 'true' : undefined}
       style={leaving ? { pointerEvents: 'none' } : undefined}
       initial={{ scale: 0.85, opacity: 0, y: 10 }}
-      animate={leaving ? { scale: 0.6, opacity: 0, y: 8 } : { scale: 1, opacity: pendingDuringRun ? 0.55 : 1, y: 0 }}
+      animate={leaving ? { scale: 0.6, opacity: 0, y: 8 } : { scale: 1, opacity: flowDimmed ? 0.3 : pendingDuringRun ? 0.55 : 1, y: 0 }}
       transition={
         leaving
           ? { duration: 0.3, ease: 'easeIn' }

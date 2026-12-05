@@ -9,6 +9,8 @@ interface TerminalNodeData {
   direction?: 'TB' | 'LR'
   /** 离场标记：节点被外部删除后先播缩小淡出动画，再由画布移除 */
   leaving?: boolean
+  /** 关联高亮压暗：有选中节点时，不在其上下游链路上的节点降低不透明度 */
+  flowDimmed?: boolean
 }
 
 const TerminalNode = memo(({ data }: NodeProps) => {
@@ -17,6 +19,7 @@ const TerminalNode = memo(({ data }: NodeProps) => {
   const Icon = isStart ? Play : Flag
   const isHorizontal = nodeData.direction === 'LR'
   const leaving = nodeData.leaving === true
+  const flowDimmed = nodeData.flowDimmed === true
 
   const targetPosition = isHorizontal ? Position.Left : Position.Top
   const sourcePosition = isHorizontal ? Position.Right : Position.Bottom
@@ -25,8 +28,10 @@ const TerminalNode = memo(({ data }: NodeProps) => {
     <motion.div
       className="flex flex-col items-center gap-1"
       style={leaving ? { pointerEvents: 'none' } : undefined}
+      // 关联高亮压暗标记：单测断言用（样式走 animate.opacity）
+      data-flow-dimmed={flowDimmed ? 'true' : undefined}
       initial={{ scale: 0.5, opacity: 0 }}
-      animate={leaving ? { scale: 0.3, opacity: 0 } : { scale: 1, opacity: 1 }}
+      animate={leaving ? { scale: 0.3, opacity: 0 } : { scale: 1, opacity: flowDimmed ? 0.3 : 1 }}
       transition={
         leaving
           ? { duration: 0.3, ease: 'easeIn' }

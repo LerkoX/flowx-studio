@@ -67,6 +67,31 @@ description: 使用 FlowX Studio 编排与运行流水线。当用户要求创�
 - **节点 `name` = 画布标题**：画布显示的节点名优先取 `Nodes.<id>.name`，未写时回退节点包 `displayName`（多个同包节点会全长一个样，大图必须自己写标题）。展开器已改为**显式 name 优先**（2026-12-01 起；此前被 displayName 覆盖，`yaml add-node --name` 白写）。已执行实例也能改标题：`execution yaml --id <E> > snap.yaml` → 改 `Nodes.<id>.name` → `execution continue --id <E> --file snap.yaml --no-run`（Name 是纯展示字段，**不触发重跑**、不算 `cannot modify node`）。
 - **生图/视频等 GPU 流水线的 `inference-ensure` 节点必须填 `expect_resident`**（1.4.0 起为必填参数）：按流水线 loader 节点实际使用的模型填写常驻键清单（checkpoint 写裸名如 `ponyDiffusionV6XL_v6StartWithThisOne`；flux 组件带前缀 `flux-unet:<文件>,flux-clip:t5=<文件>,flux-vae:vae`；controlnet 写 `cn:<名>`）。它是清场保留清单（keep）与复用感知的依据——留空会把常驻模型全卸掉（同流水线连跑每次重载数分钟）。flux 系列 loader 的模型参数默认值即 flowx.json 的 default（如 `flux1-schnell-Q4_K_S.gguf`）。流水线末尾挂 `lease-release` 节点立即交还 FIFO 闸门。
 - `workflow update` 省略的字段会保留原值（CLI 自动合并）。
+### 对象过期精准重置（批量 `--from` 多值）
+
+服务端对象是内存态（重启即 404），对象过期时**精准重置失效对象所在链的最小上游集合**，不要 `--from` 粗暴全链路重置：
+
+| 失效对象 | 最小上游集合 | `--from` 用法 |
+|---|---|---|
+| Qwen Pipe | TrLoad,TeLoad,VaeLoad | `--from TrLoad,TeLoad,VaeLoad` |
+| H3 Pipe | H3TrLoad,H3TeLoad,H3VaeLoad | `--from H3TrLoad,H3TeLoad,H3VaeLoad` |
+| 单角色卡（上游 Pipe 也过期） | GenCard + TrLoad,TeLoad,VaeLoad | `--from TrLoad,TeLoad,VaeLoad`（GenCard 在下游自动重置） |
+
+**批量重置语义**：`--from A,B,C` 对每个节点独立 DFS 收集「该节点+后续」，**并集去重**——交叉下游（如 TrLoad+TeLoad 都指向 Pipe）只重置一次。重置后 `continue` 重跑重置集，上游 SUCCESS 保留。
+
+**⚠️ 反例（不要这么做）**：`--from VramPolicy` 会重置 VramPolicy 的**全部下游**（含角色卡/法宝卡/场景卡），即使它们的 prompt 没变也会重跑浪费 ~5 分钟。要精准到失效对象所在链的最小上游。
+
+**e2e 验证**（exec 2230/2231）：`--from TrLoad,TeLoad,VaeLoad` 批量重置 → Pipe/GenCard/GenScene/SaveCard/SaveScene 重置（并集去重，Pipe 只重置一次），H3 链不受影响；`--from TrLoad,GenCard` 交叉下游 → GenCard 只重置一次。
+
+### 修改-续跑能力边界（2026-12-04 用户确认三项）
+
+| 场景 | 支持度 | 机制/备注 |
+|---|---|---|
+| **从快照删除已物化节点** | ✅ **已修复** | 引擎在 `updateExecutionGraph` 持久化新快照后自动清理 `execution_nodes` 里快照已删的残留记录（`pruneRemovedNodeRecords`）。删节点后 continue 不再被「记录有但快照无」的 failed 残留阻塞（2228 事故根因已除）。 |
+| **改 success 节点参数** | ✅ 间接支持（两步走） | `isNodeExecuted` 判定仅 SUCCESS/RUNNING 不可改。`--from 某success节点 --no-run` 重置为 PENDING → 之后 `continue --from 同节点 --file 改后yaml` 即可改参重跑。不是一步到位，但机制无 bug。 |
+| **运行中改图** | ❌ **不支持（设计边界）** | 运行中实例有独立运行时状态（执行队列/并发层/租约），运行时改图引入一致性地狱。现有 `pause → 快照 → resume` 路径是安全边界，不做运行时改图。 |
+
+- **同一工作流内多角色/多产物必须用独立节点链**：每类产物各自使用独立命名的生成+保存节点（如 `GenCardHanli→SaveImageHanli`、`GenCardMaliang→SaveImageMaliang`），组件装配节点（loader/pipe）共用；**禁止复用同一个生成节点改 prompt 重跑别的角色**——那会覆盖该节点的执行记录与产物语义（历史产物从执行记录里消失，2026-12-04 韩立/马良卡混用教训）。追加新产物时用 `execution continue --file`（或 `workflow update --file`）**新增**节点，历史产物链全部保留，可追溯、可按 `--from` 单独重跑。显示名（`name`）是纯展示字段，success 节点也能改名（如复用节点后把 `GenCard` 改名为 `文生图·马良卡` 对齐语义，不触发重跑）。
 - **改 workflow 前必须先拉最新配置做基座**：用户可能已在画布上改过节点参数（如 MaskPaint 换图/涂蒙版），在本地旧 yaml 快照上修改再整份 update 会静默冲掉用户改动（exec 1052 教训）。正确流程：`workflow list --json` 取目标流水线 `yamlConfig` 落盘 → 在这份最新 yaml 上修改 → `workflow update --file` 推回并抽查关键字段。画布侧参数丢失时可从 `execution yaml --id <N>` 的快照找回。
 - **Graph 的 subgraph 标题禁止换行**：`subgraph ID[标题]` 必须单行写完，标题跨行（如 yaml 双引号串里的 `\n`）会打断 mermaid 解析——后续边静默丢失，节点变孤立根节点被调度器全部并行起跑，绑不定参数级联报错（exec 1041 教训）。
 - **重绘蒙版边界铁律：要么整裹一个语义部位，要么不碰**——蒙版边界切在部位中间（如一条腿只圈上半段）会让模型脑补上半段、原图保留下半段，拼接处必拧。局部重绘前先想清楚目标区域是否自洽完整。

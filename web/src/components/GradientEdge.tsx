@@ -83,6 +83,8 @@ const GradientEdge = memo(({
   const isAnimated = edgeData.animated === true
   const isFailed = edgeData.status === 'failed'
   const isTraversed = edgeData.traversed === true
+  // 关联高亮压暗：有选中节点时，不在其上下游路径上的连线退到背景
+  const isDimmed = edgeData.flowDimmed === true
   const label = typeof edgeData.label === 'string' ? edgeData.label : undefined
 
   const idleColor = 'var(--edge-idle)'
@@ -110,13 +112,15 @@ const GradientEdge = memo(({
       : isTraversed
         ? 4.5
         : 4
-  const pathOpacity = isFailed
-    ? 0.95
-    : isAnimated
-      ? 1
-      : isTraversed
-        ? 0.9
-        : 0.55
+  const pathOpacity = isDimmed
+    ? 0.15
+    : isFailed
+      ? 0.95
+      : isAnimated
+        ? 1
+        : isTraversed
+          ? 0.9
+          : 0.55
 
   return (
     <>
@@ -139,8 +143,9 @@ const GradientEdge = memo(({
         </marker>
       </defs>
 
-      {/* 执行中的底层霓虹光晕：主线仍负责精确路径，光晕只负责状态识别 */}
-      {isAnimated && (
+      {/* 执行中的底层霓虹光晕：主线仍负责精确路径，光晕只负责状态识别；
+          压暗边（不在选中节点的上下游路径上）不渲染光晕 */}
+      {isAnimated && !isDimmed && (
         <path
           className="edge-neon-halo"
           d={edgePath}
@@ -160,6 +165,8 @@ const GradientEdge = memo(({
         id={id}
         className="react-flow__edge-path"
         d={edgePath}
+        // 关联高亮压暗标记：单测断言用（样式走 style.opacity）
+        data-flow-dimmed={isDimmed ? 'true' : undefined}
         stroke={stroke}
         strokeWidth={strokeWidth}
         fill="none"
@@ -168,11 +175,14 @@ const GradientEdge = memo(({
         vectorEffect="non-scaling-stroke"
         markerEnd={`url(#arrow-${id})`}
         style={{
-          filter: isAnimated
-            ? 'drop-shadow(0 0 4px rgba(34,211,238,0.75)) drop-shadow(0 0 8px rgba(168,85,247,0.45))'
-            : isFailed
-              ? 'drop-shadow(0 0 4px rgba(251,113,133,0.35))'
-              : 'none',
+          // 压暗边同时去掉光晕（drop-shadow），避免背景边抢视线
+          filter: isDimmed
+            ? 'none'
+            : isAnimated
+              ? 'drop-shadow(0 0 4px rgba(34,211,238,0.75)) drop-shadow(0 0 8px rgba(168,85,247,0.45))'
+              : isFailed
+                ? 'drop-shadow(0 0 4px rgba(251,113,133,0.35))'
+                : 'none',
           strokeDasharray: isAnimated ? '10 6' : 'none',
           animation: isAnimated ? 'edgeFlow 0.35s linear infinite' : 'none',
           opacity: pathOpacity,
@@ -186,6 +196,8 @@ const GradientEdge = memo(({
             title={label}
             style={{
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              // 压暗边的条件标签一并压暗，与路径视觉一致
+              opacity: isDimmed ? 0.3 : 1,
             }}
             className="absolute flex items-center gap-1 px-2 py-0.5 rounded-full
               bg-amber-400/10 border border-amber-400/40

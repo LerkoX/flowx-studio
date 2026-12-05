@@ -17,6 +17,7 @@ import GlowNode from '@/components/GlowNode'
 import TerminalNode from '@/components/TerminalNode'
 import GradientEdge from '@/components/GradientEdge'
 import { autoLayout, type LayoutDegradedReason } from './AutoLayout'
+import { computeFlowHighlight } from './flowHighlight'
 import {
   CANVAS_MAX_ZOOM,
   CANVAS_MIN_ZOOM,
@@ -424,6 +425,31 @@ function WorkflowCanvasInner({
   const isMobileRef = useRef(isMobile)
   isMobileRef.current = isMobile
   const [, setSelectedNode] = useState<string | null>(null)
+
+  // ---- 选中节点关联高亮（点节点突出全上下游链路）----
+  // 集合语义见 flowHighlight.ts：选中节点 ∪ 全部祖先 ∪ 全部后代 + 路径边；
+  // 同级节点（含上级的同级）不在路径上，被压暗退到背景。
+  const flowHighlight = useMemo(() => {
+    const selectedIds = nodes.filter((n) => n.selected).map((n) => n.id)
+    return computeFlowHighlight(edges, selectedIds)
+  }, [nodes, edges])
+  // 压暗标记只在「有选中」时注入，且未命中集合的项才换代；无选中时直接复用
+  // 原数组——常态渲染路径保持对象引用稳定（perf：换代会让 GradientEdge 的
+  // memo 全灭，连带 MiniMap 重渲染）。
+  const displayNodes = useMemo(() => {
+    if (!flowHighlight) return nodes
+    return nodes.map((n) =>
+      flowHighlight.nodeIds.has(n.id) ? n : { ...n, data: { ...n.data, flowDimmed: true } },
+    )
+  }, [nodes, flowHighlight])
+  const displayEdges = useMemo(() => {
+    if (!flowHighlight) return edges
+    return edges.map((e) =>
+      flowHighlight.edgeIds.has(e.id)
+        ? e
+        : { ...e, data: { ...(e.data ?? {}), flowDimmed: true } },
+    )
+  }, [edges, flowHighlight])
 
   // ---- 重排后自动取景（perf P-C1）----
   // 事故：59 节点大图初始 fitView（zoom 0.205）后，实测尺寸重排把包围盒从
@@ -1924,8 +1950,8 @@ function WorkflowCanvasInner({
   return (
     <div className="w-full h-full relative" ref={canvasRootRef}>
       <ReactFlow
-        nodes={nodes}
-        edges={edges}
+        nodes={displayNodes}
+        edges={displayEdges}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodeClick={onNodeClick}
