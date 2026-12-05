@@ -34,6 +34,7 @@ import {
   OVERVIEW_TOGGLE_RELAYOUT_SUPPRESS_MS,
   getLastOverviewToggleAt,
 } from './useCanvasOverview'
+import { useTouchGestureWatchdog } from './useTouchGestureWatchdog'
 import { useWorkflowStore } from '@/stores/workflowStore'
 import { useExecutionStore, selectActiveRun } from '@/stores/executionStore'
 import { syncCanvasStatusesFromExecutionNodes, selectExecutionAndSync } from './executionSelection'
@@ -414,6 +415,11 @@ function WorkflowCanvasInner({
   const { fitView, setCenter, getZoom, setViewport, getNodesBounds } = useReactFlow()
   const flowStore = useStoreApi()
   const isMobile = useIsMobile()
+  // 画布根容器：幽灵手势看门狗在其内定位 .react-flow__renderer
+  const canvasRootRef = useRef<HTMLDivElement>(null)
+  // d3-zoom 幽灵手势看门狗（移动端）：捏合后 touchend 丢失会导致单指拖动被当成
+  // 双指缩放，所有手指离屏后手势仍存活时强制收尾（详见 hook 注释）
+  useTouchGestureWatchdog(isMobile, canvasRootRef)
   // isMobile 经 ref 读取：取景回调保持稳定引用（否则跨断点时解析 effect 依赖变化会重跑整图）
   const isMobileRef = useRef(isMobile)
   isMobileRef.current = isMobile
@@ -1916,13 +1922,16 @@ function WorkflowCanvasInner({
   }, [nodesCollapsed, setNodesCollapsed])
 
   return (
-    <div className="w-full h-full relative">
+    <div className="w-full h-full relative" ref={canvasRootRef}>
       <ReactFlow
         nodes={nodes}
         edges={edges}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodeClick={onNodeClick}
+        // 移动端禁用双击缩放：触屏双击会绕过 d3-zoom 的 filter（xyflow 源码注释
+        // 明示），是移动端「意外缩放」的常见来源；捏合缩放不受影响
+        zoomOnDoubleClick={!isMobile}
         // 用户手动平移/缩放的时刻：重排自动取景的宽限期基准（perf P-C1）。
         // 程序性移动（setViewport/setCenter 动画）同样会触发本回调，由
         // handleMoveStart 内的抑制窗口过滤

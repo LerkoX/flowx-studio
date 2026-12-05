@@ -268,6 +268,14 @@
   cursor: grab;
 }
 
+/* 画布空白区禁止浏览器接管手势：xyflow 未给 pane 设置 touch-action，
+   Android Chrome 可能在画布上发起原生滚动/捏合与 d3-zoom 竞争，造成触摸
+   状态不同步（幽灵触点的温床——单指拖动被当成双指缩放）。节点/widget 与
+   pane 是兄弟而非后代，widget 内的滚动不受影响 */
+.react-flow__pane {
+  touch-action: none;
+}
+
 .react-flow__minimap-svg:active {
   cursor: grabbing;
 }
