@@ -76,4 +76,32 @@ describe('GradientEdge flowDimmed', () => {
     await act(async () => root.unmount())
     container.remove()
   })
+
+  it('flowHighlighted（选中链路上的常态边）：流动方向动画 + 加粗到 14', async () => {
+    const { container, root } = await renderEdge({ flowHighlighted: true })
+    const path = mainPath(container)
+    // 虚线沿 source→target 方向滚动，指示数据流向
+    expect(path.style.strokeDasharray).toBe('10 6')
+    expect(path.style.animation).toContain('edgeFlow')
+    // 高亮常态边：idle 档加粗 3.5×（4→14），透明度提亮
+    expect(mainPath(container).getAttribute('stroke-width')).toBe('14')
+    expect(path.style.opacity).toBe('0.95')
+    await act(async () => root.unmount())
+    container.remove()
+  })
+
+  it('加粗 3.5× 档位：idle=14 / traversed=16 / failed=18 / animated=19', async () => {
+    const cases = [
+      [{}, '14'],
+      [{ traversed: true }, '16'],
+      [{ status: 'failed' }, '18'],
+      [{ animated: true }, '19'],
+    ]
+    for (const [data, width] of cases) {
+      const { container, root } = await renderEdge(data)
+      expect(mainPath(container).getAttribute('stroke-width')).toBe(width)
+      await act(async () => root.unmount())
+      container.remove()
+    }
+  })
 })

@@ -85,6 +85,8 @@ const GradientEdge = memo(({
   const isTraversed = edgeData.traversed === true
   // 关联高亮压暗：有选中节点时，不在其上下游路径上的连线退到背景
   const isDimmed = edgeData.flowDimmed === true
+  // 关联高亮：处于选中节点的上下游路径上的连线（流动方向指示见下方 isFlowing）
+  const isHighlighted = edgeData.flowHighlighted === true
   const label = typeof edgeData.label === 'string' ? edgeData.label : undefined
 
   const idleColor = 'var(--edge-idle)'
@@ -105,22 +107,30 @@ const GradientEdge = memo(({
         ? 'var(--edge-traversed)'
         : 'var(--edge-idle-arrow)'
 
+  // 连线加粗 3.5×（原 idle=4 / traversed=4.5 / failed=5 / animated=5.5）。
+  // 矢量效果 non-scaling-stroke 保证缩放画布时粗细恒定；箭头 marker 按
+  // strokeWidth 比例缩放（markerWidth 3 ≈ 42px），随线宽自动放大
   const strokeWidth = isFailed
-    ? 5
+    ? 18
     : isAnimated
-      ? 5.5
+      ? 19
       : isTraversed
-        ? 4.5
-        : 4
+        ? 16
+        : 14
+  // 流动方向指示：运行中或处于选中节点的高亮链路上时，虚线沿
+  // source→target 方向滚动（edgeFlow 关键帧驱动 dash offset）
+  const isFlowing = isAnimated || isHighlighted
   const pathOpacity = isDimmed
     ? 0.15
     : isFailed
       ? 0.95
       : isAnimated
         ? 1
-        : isTraversed
-          ? 0.9
-          : 0.55
+        : isHighlighted
+          ? 0.95
+          : isTraversed
+            ? 0.9
+            : 0.55
 
   return (
     <>
@@ -135,8 +145,10 @@ const GradientEdge = memo(({
           viewBox="0 0 10 10"
           refX="8"
           refY="5"
-          markerWidth="8"
-          markerHeight="8"
+          // 线宽加粗 3.5× 后同步缩小 marker 倍数（默认 markerUnits=strokeWidth）：
+          // 3×线宽 ≈ 42~57px，保持箭头与旧视觉尺寸同量级
+          markerWidth="3"
+          markerHeight="3"
           orient="auto-start-reverse"
         >
           <path d="M 0.8 1.2 L 8.8 5 L 0.8 8.8 z" fill={arrowFill} />
@@ -150,7 +162,7 @@ const GradientEdge = memo(({
           className="edge-neon-halo"
           d={edgePath}
           stroke={`url(#gradient-${id})`}
-          strokeWidth={12}
+          strokeWidth={42}
           fill="none"
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -183,8 +195,8 @@ const GradientEdge = memo(({
               : isFailed
                 ? 'drop-shadow(0 0 4px rgba(251,113,133,0.35))'
                 : 'none',
-          strokeDasharray: isAnimated ? '10 6' : 'none',
-          animation: isAnimated ? 'edgeFlow 0.35s linear infinite' : 'none',
+          strokeDasharray: isFlowing ? '10 6' : 'none',
+          animation: isFlowing ? 'edgeFlow 0.35s linear infinite' : 'none',
           opacity: pathOpacity,
         }}
       />

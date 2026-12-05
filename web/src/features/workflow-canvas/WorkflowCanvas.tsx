@@ -444,11 +444,14 @@ function WorkflowCanvasInner({
   }, [nodes, flowHighlight])
   const displayEdges = useMemo(() => {
     if (!flowHighlight) return edges
-    return edges.map((e) =>
-      flowHighlight.edgeIds.has(e.id)
-        ? e
-        : { ...e, data: { ...(e.data ?? {}), flowDimmed: true } },
-    )
+    return edges.map((e) => {
+      // 路径边注入 flowHighlighted（GradientEdge 据此启用流动方向动画）
+      if (flowHighlight.edgeIds.has(e.id)) {
+        return { ...e, data: { ...(e.data ?? {}), flowHighlighted: true } }
+      }
+      // 其余边压暗退到背景
+      return { ...e, data: { ...(e.data ?? {}), flowDimmed: true } }
+    })
   }, [edges, flowHighlight])
 
   // ---- 重排后自动取景（perf P-C1）----
