@@ -30,6 +30,10 @@ import {
   type CanvasBounds,
   type NodeWorldRect,
 } from './canvasViewport'
+import {
+  OVERVIEW_TOGGLE_RELAYOUT_SUPPRESS_MS,
+  getLastOverviewToggleAt,
+} from './useCanvasOverview'
 import { useWorkflowStore } from '@/stores/workflowStore'
 import { useExecutionStore, selectActiveRun } from '@/stores/executionStore'
 import { syncCanvasStatusesFromExecutionNodes, selectExecutionAndSync } from './executionSelection'
@@ -557,6 +561,13 @@ function WorkflowCanvasInner({
   const setNodeRuntimeData = useWorkflowStore((s) => s.setNodeRuntimeData)
   // 顶栏一键收缩/展开所有节点：全局信号下发到各节点组件，尺寸变化触发实测重排
   const nodesCollapsed = useWorkflowStore((s) => s.nodesCollapsed)
+  // 一键收缩/展开是画布自己发起的尺寸变化（与概览切换同属「全节点同时变化」，
+  // 但语义是必须重排）：时间戳用于把它从概览抑制窗口中排除——两者同时落在
+  // 窗口内时，收缩/展开必须照常重排（见实测重排 effect 的注释）
+  const collapseAllAtRef = useRef(0)
+  useEffect(() => {
+    collapseAllAtRef.current = Date.now()
+  }, [nodesCollapsed])
   const setNodesCollapsed = useWorkflowStore((s) => s.setNodesCollapsed)
   // 画布引用的节点包定义：按 YAML 中的 nodeRef 集合批量 resolve（不拉全量列表），
   // key 为 YAML 原样 ref 字符串；nodeDefsTick 由节点变更 SSE 触发重取
@@ -1141,6 +1152,26 @@ function WorkflowCanvasInner({
     // 收缩/展开是 300ms 的 CSS 过渡，ResizeObserver 期间会上报一长串中间尺寸；
     // 防抖到尺寸稳定后再跑 ELK，避免中间态布局反复抢占最终布局
     const timer = setTimeout(() => {
+      // 概览模式切换（zoom 跨过 ~0.78/0.82 阈值）会让所有 GlowNode 显示形态突变
+      // （概览行增删、标题行数变化），实测高度随之抖动 20~45px——这是纯显示层
+      // 变化，不代表布局空间需求变化。若照常跑全图 ELK 重排，用户正在看的节点
+      // 会被搬到新坐标（「放大到一定程度视野跳走」事故）。识别到切换窗口内的
+      // 尺寸换代时直接把新 key 记账吸收、跳过本次重排：退出概览（放大）节点
+      // 变矮只是间距略大；进入概览（缩小）节点变高 ~40px，列间距足以容纳。
+      // ⚠️ 仅限「已有实测布局落地」之后（layoutKeyRef 非空）：冷启动时大图
+      // fitView 本身会把 zoom 压进概览区间（顺带写下切换时间戳），而首轮
+      // 「估算尺寸→实测尺寸」重排是画布可用性的命脉（P-C1），绝不能吸收。
+      // ⚠️ 同样不得吸收「一键收缩/展开」（collapseAllAtRef 在窗口内）：它与
+      // 概览切换同为全节点尺寸变化，但收缩的目的就是收紧间距，必须重排。
+      const now = Date.now()
+      const inOverviewWindow =
+        now - getLastOverviewToggleAt() < OVERVIEW_TOGGLE_RELAYOUT_SUPPRESS_MS
+      const inCollapseAllWindow =
+        now - collapseAllAtRef.current < OVERVIEW_TOGGLE_RELAYOUT_SUPPRESS_MS
+      if (layoutKeyRef.current !== '' && inOverviewWindow && !inCollapseAllWindow) {
+        layoutKeyRef.current = measuredSizeKey
+        return
+      }
       // 领票时刻 = 真正发起布局的时刻（不是调度时刻）：防抖窗口内可能有更新的
       // 图重建布局已经发起，票号顺序必须反映真实的请求先后
       const ticket = claimLayoutTicket()
