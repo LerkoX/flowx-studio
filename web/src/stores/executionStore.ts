@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import yaml from 'js-yaml'
 import { getExecutions, getExecution, getExecutionYaml, getExecutionNodes, getExecutionLogs } from '@/services/workflowService'
 import { useWorkflowStore } from '@/stores/workflowStore'
 import type { ExecutionStatus, ExecutionNode, ExecutionLog } from '@/types/execution'
@@ -94,6 +95,9 @@ interface ExecutionState {
   // 避免回放态画布闪烁；返回时若已不再选中该执行则丢弃结果
   refreshExecutionContext: (id: string) => Promise<void>
   updateExecutionStatus: (executionId: string, status: ExecutionStatus['status']) => void
+  // 回放态直接改实例：写回选中执行的快照 YAML 中某节点的 config.params。
+  // 持久化由画布防抖调 continue {yaml, run:false} 完成，这里只管内存态。
+  updateSnapshotNodeParams: (nodeId: string, params: Record<string, string>) => void
   updateExecutionMetadata: (executionId: string, metadata: Record<string, unknown>) => void
   setExecutionNodes: (nodes: ExecutionNode[]) => void
   appendRealtimeLog: (entry: ExecutionLog) => void
@@ -693,6 +697,33 @@ export const useExecutionStore = create<ExecutionState>((set, get) => {
     } catch (error) {
       console.error('Failed to refresh execution context', error)
     }
+  },
+
+  // 回放态直接改实例：写回选中执行的快照 YAML（仅内存态，持久化由画布防抖完成）。
+  // 与 workflowStore.updateNodeParams 同逻辑，只是目标换成 selectedExecutionYaml。
+  updateSnapshotNodeParams: (nodeId, params) => {
+    set((state) => {
+      const snapshotYaml = state.selectedExecutionYaml
+      if (!snapshotYaml) return state
+      try {
+        const doc = yaml.load(snapshotYaml) as Record<string, unknown> | undefined
+        if (!doc || typeof doc !== 'object') return state
+        const nodes = (doc.Nodes || doc.nodes) as Record<string, unknown> | undefined
+        const nodeDef = nodes?.[nodeId] as Record<string, unknown> | undefined
+        if (!nodeDef || typeof nodeDef !== 'object') return state
+        const config = { ...((nodeDef.config as Record<string, unknown>) ?? {}) }
+        if (Object.keys(params).length > 0) {
+          config.params = params
+        } else {
+          delete config.params
+        }
+        nodeDef.config = config
+        const newYaml = yaml.dump(doc, { lineWidth: -1, noRefs: true })
+        return { selectedExecutionYaml: newYaml }
+      } catch {
+        return state
+      }
+    })
   },
 
   updateExecutionStatus: (executionId, status) => {

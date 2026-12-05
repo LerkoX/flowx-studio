@@ -122,11 +122,15 @@ export async function runWorkflow(
  */
 export async function continueExecution(
   executionId: string,
-  yaml?: string
+  yaml?: string,
+  run = true
 ): Promise<ApiResponse<{ executionId: number; status: string }>> {
-  const response = await apiClient.post(`/api/v1/executions/${executionId}/continue`,
-    yaml ? { yaml } : {}
-  )
+  const body: Record<string, unknown> = {}
+  if (yaml) body.yaml = yaml
+  // run=false 仅更新执行快照不运行（后端要求此时必须提供 yaml）——
+  // 回放态直接改实例参数时走这条路，不新建执行、不动流水线定义
+  if (!run) body.run = false
+  const response = await apiClient.post(`/api/v1/executions/${executionId}/continue`, body)
   return response.data
 }
 

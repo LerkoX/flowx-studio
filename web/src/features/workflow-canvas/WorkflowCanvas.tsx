@@ -44,7 +44,7 @@ import { useIsMobile } from '@/hooks/useMediaQuery'
 import { parseWorkflowGraph, parseParamSources, type ParsedGroup } from '@/utils/mermaidParser'
 import yaml from 'js-yaml'
 import GroupFrames from './GroupFrames'
-import { updateWorkflow, getWorkflow, getWorkflowExecutors, getExecutions, getExecution, getExecutionMedia } from '@/services/workflowService'
+import { updateWorkflow, getWorkflow, getWorkflowExecutors, getExecutions, getExecution, getExecutionMedia, continueExecution } from '@/services/workflowService'
 import { resolveNodes } from '@/services/nodeService'
 import type { NodeDefinition } from '@/types/node'
 import type { ExecutorResolutionResult, NodeRuntimeData, OutputIncompleteReason } from '@/types/workflow'
@@ -616,6 +616,8 @@ function WorkflowCanvasInner({
   const runningExecutionId = useExecutionStore((s) => s.runningExecutionId)
   const runningWorkflowId = useExecutionStore((s) => s.runningWorkflowId)
   const selectedExecutionYaml = useExecutionStore((s) => s.selectedExecutionYaml)
+  const executionsList = useExecutionStore((s) => s.executions)
+  const selectedExecution = useExecutionStore((s) => s.selectedExecution)
   const observedRun = useExecutionStore((s) => s.observedRun)
   // 后台运行指示：有存活执行（本端发起的，或按执行列表反查到的他端运行）、
   // 但当前未选中任何执行（编辑态）。只在它属于当前流水线时展示，
@@ -684,8 +686,22 @@ function WorkflowCanvasInner({
       ? selectedExecutionYaml
       : currentWorkflow?.yamlConfig
 
-  // 仅编辑态（数据源为流水线模板）允许组件写回参数；回放态快照只读
-  const paramsEditable = !!currentWorkflow && sourceYaml === currentWorkflow.yamlConfig
+  // 回放态+编辑模式=直接改执行快照（钉住机制：改实例不改流水线定义），
+  // 仅限已终态的执行（运行/暂停中改图是设计边界）；编辑态仍写回流水线模板
+  const selectedExecStatus =
+    executionsList.find((e) => String(e.id) === String(selectedExecutionId))?.status ??
+    selectedExecution?.status
+  const replayEditing =
+    !!selectedExecutionId &&
+    !!selectedExecutionYaml &&
+    mode === 'edit' &&
+    (selectedExecStatus === 'success' ||
+      selectedExecStatus === 'failed' ||
+      selectedExecStatus === 'cancelled')
+  const replayEditingRef = useRef(replayEditing)
+  replayEditingRef.current = replayEditing
+  const paramsEditable =
+    replayEditing || (!!currentWorkflow && sourceYaml === currentWorkflow.yamlConfig)
 
   // 一次 yaml.load 解析出画布需要的全部派生信息（节点 ref/名称/参数 + 图结构签名）：
   // 参数写回只改变量值，structKey 不变 → 不跑 mermaid 解析/ELK 布局（perf P-1/P-2）
@@ -765,6 +781,39 @@ function WorkflowCanvasInner({
     }, 800)
   }, [persistNow])
 
+  // 回放态改实例：写回快照内存态 → 防抖持久化走 continue {yaml, run:false}。
+  // 后端拒绝（如 SUCCESS 节点不可改）时 toast + 回读最新快照还原显示，不静默
+  const snapshotPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const snapshotPersistNow = useCallback(async () => {
+    const st = useExecutionStore.getState()
+    const execId = st.selectedExecutionId
+    const yamlStr = st.selectedExecutionYaml
+    if (!execId || !yamlStr) return
+    try {
+      await continueExecution(execId, yamlStr, false)
+    } catch (err) {
+      console.error('Failed to persist snapshot params:', err)
+      toast.error(t('canvas.paramsPersistFailed', { message: err instanceof Error ? err.message : String(err) }))
+      try {
+        await st.refreshExecutionContext(execId)
+      } catch {
+        // 回读失败时保留本地状态（下一次操作再同步）
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  const handleSnapshotParamsChange = useCallback((nodeId: string, params: Record<string, string>) => {
+    useExecutionStore.getState().updateSnapshotNodeParams(nodeId, params)
+    if (snapshotPersistTimerRef.current) clearTimeout(snapshotPersistTimerRef.current)
+    snapshotPersistTimerRef.current = setTimeout(() => {
+      snapshotPersistTimerRef.current = null
+      void snapshotPersistNow()
+    }, 800)
+  }, [snapshotPersistNow])
+  // 节点 data 构建通过 ref 读最新 handler（builder 依赖保持稳定，不触发整图重建）
+  const handleSnapshotParamsChangeRef = useRef(handleSnapshotParamsChange)
+  handleSnapshotParamsChangeRef.current = handleSnapshotParamsChange
+
   useEffect(() => {
     return () => {
       // 卸载前把挂起的防抖写回立即落库（fire-and-forget）：
@@ -773,6 +822,12 @@ function WorkflowCanvasInner({
         pendingParamsFlush().catch(() => undefined)
       }
       if (persistTimerRef.current) clearTimeout(persistTimerRef.current)
+      // 回放态快照防抖同口径：离开画布页窗口内的修改立即落库
+      if (snapshotPersistTimerRef.current) {
+        clearTimeout(snapshotPersistTimerRef.current)
+        snapshotPersistTimerRef.current = null
+        void snapshotPersistNow().catch(() => undefined)
+      }
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
       pendingParamsFlush = null
     }
@@ -903,7 +958,10 @@ function WorkflowCanvasInner({
               // （选中不受影响：选中是视图反馈，两种模式都要能高亮）
               interactive: modeRef.current === 'edit',
               onParamsChange: paramsEditable
-                ? (params: Record<string, string>) => handleNodeParamsChange(n.id, params)
+                ? (params: Record<string, string>) =>
+                    replayEditingRef.current
+                      ? handleSnapshotParamsChangeRef.current(n.id, params)
+                      : handleNodeParamsChange(n.id, params)
                 : undefined,
             },
           }
@@ -1385,8 +1443,6 @@ function WorkflowCanvasInner({
       slots.clear()
     }
   }, [])
-
-  const selectedExecution = useExecutionStore((s) => s.selectedExecution)
 
   // 执行器归属查询：编辑态按当前定义解析（与运行链路同一事实源），
   // 回放态带 executionId 用执行快照解析（不随后续修改漂移）。
@@ -2124,11 +2180,9 @@ function WorkflowCanvasInner({
         <button
           onClick={() => {
             const next = mode === 'preview' ? 'edit' : 'preview'
-            // 进入编辑模式时退出回放态：编辑对象是流水线模板本身而非执行快照，
-            // 清除选中执行（状态着色/运行时数据/日志过滤随 selectExecutionAndSync 一并复位）
-            if (next === 'edit' && selectedExecutionId) {
-              void selectExecutionAndSync(null)
-            }
+            // 进入编辑模式不再退出回放态：回放态+编辑=直接改当前执行实例的快照
+            //（钉住机制，参数经 continue {run:false} 写回快照），编辑态无选中执行时
+            // 仍编辑流水线模板定义
             setMode(next)
           }}
           className={`p-1.5 rounded-md flex-shrink-0 transition-colors ${

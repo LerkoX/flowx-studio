@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import { useParams, useSearchParams, Navigate } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { ChevronRight, ChevronLeft, Play, Pause, Loader2, History, Square, Clock } from 'lucide-react'
@@ -410,11 +410,13 @@ export default function WorkflowCanvasPage() {
   // 顶栏「历史」（快照历史）入口：图标 + tooltip，打开右侧抽屉。
   // 与既有 History 图标按钮（执行历史下拉）区分：本入口是流水线/执行的 YAML 版本
   // 时间线（快照），编辑态与回放态都可用——回放态下自动切换为该执行的快照历史
-  const snapshotHistoryButton = (
+  // 修改记录（快照历史）入口：固定在顶部标签栏第 2 位（跟在第一个 tab 后面），
+  // 不再放右侧工具按钮区（canvasAction）
+  const snapshotHistoryTabButton = (
     <button
       onClick={() => setSnapshotHistoryOpen(true)}
-      className="flex items-center justify-center w-7 h-7 rounded-md flex-shrink-0
-                 text-white/60 hover:text-white/80 hover:bg-white/10 transition-colors"
+      className="px-3 flex items-center justify-center flex-shrink-0
+                 text-white/60 hover:text-white/80 hover:bg-white/5 transition-colors"
       title={t('canvas.tabHistory')}
       data-testid="snapshot-history-entry"
     >
@@ -428,7 +430,6 @@ export default function WorkflowCanvasPage() {
       {runButton}
       {pauseResumeButton}
       {cancelButton}
-      {snapshotHistoryButton}
     </>
   )
 
@@ -506,25 +507,28 @@ export default function WorkflowCanvasPage() {
         <div className="fixed inset-x-0 bottom-0 z-50 h-12
                         bg-panel/95 border-t border-white/10
                         flex items-center justify-around px-2 pb-safe">
-          {tabs.map((tabItem) => (
-            <button
-              key={tabItem.key}
-              onClick={() => {
-                if (activeTab === tabItem.key && mobileParamsOpen) {
-                  setMobileParamsOpen(false)
-                } else {
-                  setTab(tabItem.key)
-                  setMobileParamsOpen(true)
-                }
-              }}
-              className={`flex-1 py-2 text-xs font-medium transition-colors ${
-                activeTab === tabItem.key && mobileParamsOpen
-                  ? 'text-indigo-300'
-                  : 'text-white/50'
-              }`}
-            >
-              {t(tabItem.labelKey)}
-            </button>
+          {tabs.map((tabItem, idx) => (
+            <Fragment key={tabItem.key}>
+              <button
+                onClick={() => {
+                  if (activeTab === tabItem.key && mobileParamsOpen) {
+                    setMobileParamsOpen(false)
+                  } else {
+                    setTab(tabItem.key)
+                    setMobileParamsOpen(true)
+                  }
+                }}
+                className={`flex-1 py-2 text-xs font-medium transition-colors ${
+                  activeTab === tabItem.key && mobileParamsOpen
+                    ? 'text-indigo-300'
+                    : 'text-white/50'
+                }`}
+              >
+                {t(tabItem.labelKey)}
+              </button>
+              {/* 修改记录固定在标签栏第 2 位 */}
+              {idx === 0 && snapshotHistoryTabButton}
+            </Fragment>
           ))}
           {/* 历史执行入口：打开抽屉并展开执行选择器 */}
           <button
@@ -634,13 +638,16 @@ export default function WorkflowCanvasPage() {
 
             {/* 标签切换 */}
             <div className="flex border-b border-white/10">
-              {tabs.map((tabItem) => (
-                <TabButton
-                  key={tabItem.key}
-                  active={activeTab === tabItem.key}
-                  onClick={() => setTab(tabItem.key)}
-                  label={t(tabItem.labelKey)}
-                />
+              {tabs.map((tabItem, idx) => (
+                <Fragment key={tabItem.key}>
+                  <TabButton
+                    active={activeTab === tabItem.key}
+                    onClick={() => setTab(tabItem.key)}
+                    label={t(tabItem.labelKey)}
+                  />
+                  {/* 修改记录固定在标签栏第 2 位 */}
+                  {idx === 0 && snapshotHistoryTabButton}
+                </Fragment>
               ))}
               {/* 收起按钮 */}
               <button

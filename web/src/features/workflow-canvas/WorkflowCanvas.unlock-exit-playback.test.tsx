@@ -1,5 +1,6 @@
 // @ts-nocheck — 行为测试：回放态（选中执行）下点击画布「解锁编辑」按钮，
-// 应自动退出回放态——编辑对象是流水线模板本身，而非某次执行的快照
+// 不退出回放态——回放态+编辑=直接改当前执行实例的快照（钉住机制，
+// 参数经 continue {run:false} 写回快照）；仅无选中执行时才编辑流水线模板
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
@@ -135,7 +136,7 @@ function findModeToggle(container) {
   )
 }
 
-describe('解锁编辑自动退出回放态', () => {
+describe('解锁编辑保留回放态（钉住：直接改执行实例）', () => {
   beforeEach(async () => {
     await selectExecutionAndSync(null)
     useWorkflowStore.getState().setCurrentWorkflow({
@@ -148,7 +149,7 @@ describe('解锁编辑自动退出回放态', () => {
     })
   })
 
-  it('回放态点击解锁编辑：自动清除执行选中，画布恢复编辑流水线模板', async () => {
+  it('回放态点击解锁编辑：保留执行选中，进入快照编辑（不跳回流水线模板）', async () => {
     const container = document.createElement('div')
     document.body.appendChild(container)
     const root = createRoot(container)
@@ -178,15 +179,15 @@ describe('解锁编辑自动退出回放态', () => {
     })
     await settle(800)
 
-    // 断言：执行选中被清除、节点状态着色清空（回到编辑流水线模板本身）
+    // 断言：执行选中保留（仍回放态）、节点状态着色保留（画布仍按快照渲染）
     expect(
       useExecutionStore.getState().selectedExecutionId,
-      '解锁编辑后应退出回放态（无选中执行）',
-    ).toBeNull()
+      '解锁编辑后应仍停留在回放态（选中执行不变）',
+    ).toBe('201')
     expect(
-      useWorkflowStore.getState().nodeStatuses,
-      '解锁编辑后节点状态着色应清空',
-    ).toEqual({})
+      useWorkflowStore.getState().nodeStatuses.SaveImage,
+      '解锁编辑后节点状态着色应保留（快照渲染不跳模板）',
+    ).toBe('success')
 
     // 按钮应进入「编辑模式」title 状态（再点一次回到预览）
     expect(findModeToggle(container)?.getAttribute('title')).toMatch(/编辑模式|Edit mode/)
