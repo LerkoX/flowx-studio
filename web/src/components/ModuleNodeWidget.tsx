@@ -451,7 +451,7 @@ const ModuleNodeWidgetInner = ({
         // 没有这个定高基时百分比失效，内容按实际高度撑开并外溢（溢出链第 3 层）。
         // 有了定高基，超高内容在本卡片内部滚动（widget 自带 overflow:auto），而非外溢。
         <div
-          className="flex flex-col gap-1"
+          className="node-widget-content flex flex-col gap-1"
           style={autoHeight ? undefined : { height: '100%', minHeight: 0 }}
         >
           {/* 终态空态（失败/取消/跳过/成功无产出）：宿主文案替代插件占位，

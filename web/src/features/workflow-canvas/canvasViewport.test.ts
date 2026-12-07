@@ -250,3 +250,19 @@ describe('重排后自动取景的决策（perf P-C1）', () => {
     expect(nodesOutsideRatio([], visibleRect)).toBe(0)
   })
 })
+
+describe('nextLowZoomState（低缩放 LOD 迟滞）', () => {
+  it('进入阈值以下才开启，退出阈值以上才关闭，区间内保持原状态', async () => {
+    const { nextLowZoomState, CANVAS_LOD_ENTER_ZOOM, CANVAS_LOD_EXIT_ZOOM } = await import('./canvasViewport')
+    // 非低缩放出发：低于进入阈值才进入
+    expect(nextLowZoomState(CANVAS_LOD_ENTER_ZOOM - 0.01, false)).toBe(true)
+    expect(nextLowZoomState(CANVAS_LOD_ENTER_ZOOM, false)).toBe(false)
+    expect(nextLowZoomState(CANVAS_LOD_ENTER_ZOOM + 0.01, false)).toBe(false)
+    // 迟滞区间（0.28~0.34）：保持上一状态
+    expect(nextLowZoomState(0.31, false)).toBe(false)
+    expect(nextLowZoomState(0.31, true)).toBe(true)
+    // 已进入低缩放：高于退出阈值才恢复
+    expect(nextLowZoomState(CANVAS_LOD_EXIT_ZOOM - 0.01, true)).toBe(true)
+    expect(nextLowZoomState(CANVAS_LOD_EXIT_ZOOM, true)).toBe(false)
+  })
+})

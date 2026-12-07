@@ -26,6 +26,7 @@ import {
   PROGRAMMATIC_MOVE_GUARD_MS,
   RELAYOUT_REFIT_USER_GRACE_MS,
   canvasFitPadding,
+  nextLowZoomState,
   shouldRefitAfterRelayout,
   viewportForContent,
   type CanvasBounds,
@@ -420,6 +421,39 @@ function WorkflowCanvasInner({
   // isMobile 经 ref 读取：取景回调保持稳定引用（否则跨断点时解析 effect 依赖变化会重跑整图）
   const isMobileRef = useRef(isMobile)
   isMobileRef.current = isMobile
+
+  // ---- 低缩放 LOD（perf：大图全图取景的媒体光栅化治理）----
+  // 实测：233 节点全图取景 zoom≈0.06，610 img / 466 video 同时参与光栅化
+  // （位图内存 ~1.1GB），缩放每帧重合成 → 卡顿。zoom 低于阈值时在画布根打
+  // data-zoom-low，widget 内容区 content-visibility:hidden 整块跳过渲染
+  // （不卸载、状态保留、放大即恢复）。单例订阅 + rAF 节流：缩放动画每帧只写
+  // 一次 DOM 属性，不触发任何 React 重渲染；迟滞区间防临界点抖动。
+  useEffect(() => {
+    const root = canvasRootRef.current
+    if (!root) return
+    let low = false
+    let raf = 0
+    const sync = () => {
+      raf = 0
+      const zoom = flowStore.getState().transform[2]
+      const next = nextLowZoomState(zoom, low)
+      if (next === low) return
+      low = next
+      if (low) {
+        root.setAttribute('data-zoom-low', '1')
+      } else {
+        root.removeAttribute('data-zoom-low')
+      }
+    }
+    sync()
+    const unsub = flowStore.subscribe(() => {
+      if (!raf) raf = requestAnimationFrame(sync)
+    })
+    return () => {
+      unsub()
+      if (raf) cancelAnimationFrame(raf)
+    }
+  }, [flowStore])
   const [, setSelectedNode] = useState<string | null>(null)
 
   // ---- 选中节点关联高亮（点节点突出全上下游链路）----

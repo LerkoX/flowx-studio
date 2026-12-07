@@ -17,6 +17,22 @@ export const CANVAS_MIN_ZOOM = 0.02
 /** 画布最大缩放 */
 export const CANVAS_MAX_ZOOM = 2
 
+/**
+ * 低缩放 LOD 阈值（perf：大图全图取景的媒体光栅化治理，2026-12-07）。
+ * 实测背景：233 节点画布全图取景 zoom≈0.06，610 img / 466 video 同时参与
+ * 光栅化（位图内存 ~1.1GB），缩放每帧重合成 → 卡顿。zoom < 0.28 时节点内容
+ * 物理上不足 70px 宽、完全不可读，此时 widget 内容区用 content-visibility:hidden
+ * 整块跳过渲染（不卸载、状态保留、放大即恢复）。
+ * 进入/退出不同阈值形成迟滞区间，避免停在临界点时反复切换。
+ */
+export const CANVAS_LOD_ENTER_ZOOM = 0.28
+export const CANVAS_LOD_EXIT_ZOOM = 0.34
+
+/** 低缩放 LOD 状态机：迟滞区间内保持上一状态 */
+export function nextLowZoomState(zoom: number, wasLow: boolean): boolean {
+  return wasLow ? zoom < CANVAS_LOD_EXIT_ZOOM : zoom < CANVAS_LOD_ENTER_ZOOM
+}
+
 /** fitView 边距（视口比例）：桌面 8% / 移动端 5% */
 export const CANVAS_FIT_PADDING = 0.08
 export const CANVAS_FIT_PADDING_MOBILE = 0.05
