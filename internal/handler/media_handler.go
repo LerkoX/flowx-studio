@@ -3,6 +3,7 @@ package handler
 import (
 	"fmt"
 	"io"
+	"strconv"
 	"mime"
 	"net/http"
 	"net/url"
@@ -22,6 +23,7 @@ import (
 type MediaHandler struct {
 	roots     []string // 已解析符号链接的白名单根目录（绝对路径）
 	uploadDir string   // 上传落点根目录（空 = 自动：flowx-input/uploads，见 targetDir）
+	thumbDir  string   // 缩略图磁盘缓存目录（空 = 关闭 ?w= 缩略，原样输出）
 }
 
 // NewMediaHandler 创建媒体文件处理器；roots 为可读白名单目录（需已展开 ~），
@@ -29,8 +31,11 @@ type MediaHandler struct {
 // 上传**不限扩展名、不限大小**，只要落在 uploadDir 下即可。
 // uploadDir 不在 roots 内时自动补进可读白名单——否则刚上传的文件自己都预览不了。
 // 构造时对每个 root 做 Abs + EvalSymlinks；root 不存在时跳过（运行期该 root 下文件一律 403）。
-func NewMediaHandler(roots []string, uploadDir string) *MediaHandler {
+func NewMediaHandler(roots []string, uploadDir string, thumbDir ...string) *MediaHandler {
 	h := &MediaHandler{}
+	if len(thumbDir) > 0 {
+		h.thumbDir = strings.TrimSpace(thumbDir[0])
+	}
 	for _, r := range roots {
 		abs, err := filepath.Abs(r)
 		if err != nil {
@@ -106,6 +111,16 @@ func (h *MediaHandler) Serve(c *gin.Context) {
 	if err != nil || info.IsDir() {
 		Error(c, http.StatusNotFound, "file not found")
 		return
+	}
+
+	// 缩略图（perf：画布缩放卡顿治理）：?w=<px> 仅对图片生效，等比缩放 + 磁盘缓存；
+	// 不适用（非图片 / w 缺省或非法 / w >= 原图宽度 / 解码失败）时回退原图输出
+	if wStr := strings.TrimSpace(c.Query("w")); wStr != "" && isThumbnailableImage(real) {
+		if w, err := strconv.Atoi(wStr); err == nil && w > 0 {
+			if h.serveThumb(c, real, info, w) {
+				return
+			}
+		}
 	}
 
 	// ETag + no-cache：客户端每次发条件请求校验，未变命中 304（大文件省流量），

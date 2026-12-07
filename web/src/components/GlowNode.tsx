@@ -9,6 +9,7 @@ import { useExecutionStore } from '@/stores/executionStore'
 import { useWorkflowStore } from '@/stores/workflowStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { getCurrentTheme } from '@/utils/theme'
+import { withImageThumb } from '@/utils/mediaThumb'
 import ModuleNodeWidget, { buildWidgetUrl } from '@/components/ModuleNodeWidget'
 import NodeEmptyState from '@/components/NodeEmptyState'
 import OutputExplorer from '@/components/OutputExplorer'
@@ -223,6 +224,29 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   const preview = runtime ? runtime.preview : nodeData.preview
   const media = runtime ? runtime.media : nodeData.media
 
+  // 缩略图改写（perf：画布缩放卡顿治理）：preview/media 里的图片 URL 统一追加
+  // ?w=768（服务端等比缩放 + 磁盘缓存）——回放态一张画布可能上百张全尺寸 PNG
+  // （111MB 级），浏览器全量解码 + 缩放时每帧重光栅化是卡顿主因。widget 零改动。
+  const thumbPreview = useMemo(
+    () => {
+      if (!preview?.url) return preview
+      const thumb = withImageThumb(preview.url)
+      return thumb === preview.url ? preview : { ...preview, url: thumb }
+    },
+    [preview],
+  )
+  const thumbMedia = useMemo(() => {
+    if (!media) return media
+    let changed = false
+    const next: Record<string, string> = {}
+    for (const [k, v] of Object.entries(media)) {
+      const t = withImageThumb(v)
+      if (t !== v) changed = true
+      next[k] = t ?? v
+    }
+    return changed ? next : media
+  }, [media])
+
   // 仅带 UI 组件的节点订阅运行时数据，且收窄到本节点 paramSources 实际引用的
   // 上游节点输出键（kind === 'node' 的 nodeId.field）：若订阅整个 nodeRuntimeData
   // 映射，任何节点的预览帧/输出更新都会换代整个 map，唤醒所有带 UI 的节点重渲染
@@ -293,15 +317,15 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
       onParamsChange: interactive ? nodeData.onParamsChange : undefined,
       execution: toWidgetExecution(selectedExecution),
       // 实时预览帧透传给节点自定义 UI（组件自行渲染，外壳不渲染预览）
-      preview,
+      preview: thumbPreview,
       // 其它媒体产物（kind → URL）：目前用于 kind=input 的输入原图，供对比控件
       // 在推理服务对象被驱逐后仍能复现原图
-      media,
+      media: thumbMedia,
       theme,
       locale: typeof navigator !== 'undefined' ? navigator.language : 'zh-CN',
     }),
     // 依赖已列全（nodeStatus 已取代旧的内联 status 变量），无需 disable 注释
-    [nodeData.id, nodeData.nodeRef, nodeStatus, inputs, outputs, nodeData.params, paramSources, nodeData.onParamsChange, interactive, selectedExecution, preview, media, theme]
+    [nodeData.id, nodeData.nodeRef, nodeStatus, inputs, outputs, nodeData.params, paramSources, nodeData.onParamsChange, interactive, selectedExecution, thumbPreview, thumbMedia, theme]
   )
 
   const hasInputs = inputs && inputs.length > 0
