@@ -297,7 +297,9 @@ const GroupFrames = memo(function GroupFrames({ groups }: { groups: ParsedGroup[
                 transform: `translate(${l.left * zoom + vx}px, ${l.top * zoom + vy}px)`,
                 width: l.width * zoom,
                 height: l.height * zoom,
-                border: `1px solid rgba(${f.color}, 0.35)`,
+                // 分组框边框加粗（用户要求「各种线条都加粗」）：1px → 2.5px，
+                // 不透明度 0.35 → 0.55，缩小时也看得出分组边界
+                border: `2.5px solid rgba(${f.color}, 0.55)`,
                 borderRadius: 14,
                 // 柔和的底色 + 顶部渐亮，暗色画布上不抢节点风头
                 background: `linear-gradient(180deg, rgba(${f.color}, 0.14) 0%, rgba(${f.color}, 0.07) 100%)`,
@@ -336,7 +338,7 @@ const GroupFrames = memo(function GroupFrames({ groups }: { groups: ParsedGroup[
                 color: `rgba(${f.color}, 0.95)`,
                 // 底色走主题变量：浅色画布上不再是悬浮深黑块（与节点卡片同底）
                 background: 'var(--node-surface)',
-                border: `1px solid rgba(${f.color}, 0.4)`,
+                border: `2px solid rgba(${f.color}, 0.6)`,
                 borderRadius: 999,
                 whiteSpace: 'nowrap',
                 userSelect: 'none',

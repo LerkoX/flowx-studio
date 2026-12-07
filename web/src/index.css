@@ -326,10 +326,11 @@
    （实测 LOD 开关前后所有节点 transform 完全一致，不触发实测重排）。 */
 [data-zoom-low='1'] .react-flow__node {
   content-visibility: hidden;
-  /* 兜底尺寸取实测中位数（宽 326 / 高 558，实测 233 节点：宽 286~366、
-     高 318~818）——设偏了会让 LOD 切换时节点盒子整体变形（用户看到「跳闪」）。
-     auto 会在节点曾以完整状态渲染过后记住真实尺寸，首次进入用下面的兜底。 */
-  contain-intrinsic-size: auto 558px auto 326px;
+  /* 尺寸取每个节点自己的实测值（WorkflowCanvas 在进入 LOD 时写入
+     --lod-w / --lod-h），保证 LOD 切换前后盒子尺寸完全一致：
+     不跳闪、也不因抑制重排而按错误尺寸排布出现重叠。
+     下面的兜底值仅用于极少数尚未测量到的节点。 */
+  contain-intrinsic-size: var(--lod-w, 326px) var(--lod-h, 558px);
   /* 占位块：元素自身盒子，content-visibility:hidden 下仍然绘制。
      取色用节点自己的 accentColor（GlowNode 回写到父级的 --node-accent），
      与节点卡片内图标渐变/顶部彩条同源，不自造颜色。 */

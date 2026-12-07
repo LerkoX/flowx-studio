@@ -108,18 +108,13 @@ const GradientEdge = memo(({
         : 'var(--edge-idle-arrow)'
 
   // 连线加粗（屏幕恒定宽度，non-scaling-stroke 不受缩放影响）。
-  // 用户反馈「各种线条还是很细」→ 在 18/20/22/23 基础上再提约 60%，
-  // 且各状态间拉开差距（状态一服可得）：
-  //   idle 26 / traversed 31 / animated 37 / failed 34
+  // 用户要求「再粗 5 倍」：×5 → idle 130 / traversed 155 / failed 170 / animated 185。
   // 矢量效果 non-scaling-stroke 保证缩放画布时粗细恒定；箭头 marker 按
   // strokeWidth 比例缩放，倍数同步下调以保持箭头视觉尺寸不变
-  const strokeWidth = isFailed
-    ? 34
-    : isAnimated
-      ? 37
-      : isTraversed
-        ? 31
-        : 26
+  const EDGE_WIDTH_SCALE = 5
+  const strokeWidth =
+    EDGE_WIDTH_SCALE *
+    (isFailed ? 34 : isAnimated ? 37 : isTraversed ? 31 : 26)
   // 流动方向指示：运行中或处于选中节点的高亮链路上时，虚线沿
   // source→target 方向滚动（edgeFlow 关键帧驱动 dash offset）
   const isFlowing = isAnimated || isHighlighted
@@ -151,9 +146,9 @@ const GradientEdge = memo(({
           refX="8"
           refY="5"
           // marker 单位默认是 strokeWidth，线宽加大后倍数需同步下调，
-          // 否则箭头会被放大到盖住节点：1.6×37 ≈ 59px（与旧 3×19 相当）
-          markerWidth="1.6"
-          markerHeight="1.6"
+          // 否则箭头会被放大到盖住节点（1.6/5×185 ≈ 59px）
+          markerWidth={1.6 / EDGE_WIDTH_SCALE}
+          markerHeight={1.6 / EDGE_WIDTH_SCALE}
           orient="auto-start-reverse"
         >
           <path d="M 0.8 1.2 L 8.8 5 L 0.8 8.8 z" fill={arrowFill} />

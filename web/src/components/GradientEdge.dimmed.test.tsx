@@ -81,18 +81,18 @@ describe('GradientEdge flowDimmed', () => {
     expect(path.style.strokeDasharray).toBe('10 6')
     expect(path.style.animation).toContain('edgeFlow')
     // 高亮常态边：idle 档线宽，透明度提亮
-    expect(mainPath(container).getAttribute('stroke-width')).toBe('26')
+    expect(mainPath(container).getAttribute('stroke-width')).toBe('130')
     expect(path.style.opacity).toBe('0.95')
     await act(async () => root.unmount())
     container.remove()
   })
 
-  it('线宽档位：idle=26 / traversed=31 / failed=34 / animated=37', async () => {
+  it('线宽档位（×5）：idle=130 / traversed=155 / failed=170 / animated=185', async () => {
     const cases = [
-      [{}, '26'],
-      [{ traversed: true }, '31'],
-      [{ status: 'failed' }, '34'],
-      [{ animated: true }, '37'],
+      [{}, '130'],
+      [{ traversed: true }, '155'],
+      [{ status: 'failed' }, '170'],
+      [{ animated: true }, '185'],
     ]
     for (const [data, width] of cases) {
       const { container, root } = await renderEdge(data)

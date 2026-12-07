@@ -446,6 +446,24 @@ function WorkflowCanvasInner({
       low = next
       lodToggleAtRef.current = Date.now()
       if (low) {
+        // 把每个节点的**实测尺寸**写成 CSS 变量，供 contain-intrinsic-size 使用。
+        // 用固定兜底值会让 LOD 态与真实尺寸不一致（实测真实高度 318~818 差异极大），
+        // 放大恢复内容时尺寸突变 → 要么触发整图重排（跳闪），要么抑制重排后节点
+        // 按错误尺寸排布而**重叠**（用户 2026-12-07 实测）。逐节点精确值可让
+        // LOD 切换前后盒子尺寸完全一致 → 既不跳闪也不重叠。
+        const byId = new Map<string, Element>()
+        root.querySelectorAll('.react-flow__node').forEach((el) => {
+          const id = el.getAttribute('data-id')
+          if (id) byId.set(id, el)
+        })
+        for (const n of nodesRef.current) {
+          const m = n.measured
+          const el = byId.get(n.id)
+          if (!el || !m?.width || !m?.height) continue
+          const style = (el as HTMLElement).style
+          style.setProperty('--lod-w', `${Math.round(m.width)}px`)
+          style.setProperty('--lod-h', `${Math.round(m.height)}px`)
+        }
         root.setAttribute('data-zoom-low', '1')
       } else {
         root.removeAttribute('data-zoom-low')
