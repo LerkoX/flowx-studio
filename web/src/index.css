@@ -303,12 +303,13 @@
 }
 
 /* 连线流动动画：dashoffset 递减使虚线沿路径方向（source → target）流动。
-   dasharray 周期统一为 16（运行中 10+6，静态 3+13），保证循环无缝。
+   周期需与 GradientEdge 的 strokeDasharray 一致（现为 '30 20'，周期 50）——
+   线宽 8~12px 下标为 16 的旧周期太密、流动感不可见。
    perf：节点/连线的霓虹光晕层（大半径模糊 + filter）已删除——缩放/平移时
    每帧重栅格化是画布卡顿的主要来源；状态提示改用描边 + 小半径阴影 + 流动动画 */
 @keyframes edgeFlow {
   to {
-    stroke-dashoffset: -16;
+    stroke-dashoffset: -50;
   }
 }
 

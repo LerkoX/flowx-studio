@@ -183,8 +183,12 @@ const GradientEdge = memo(({
         style={{
           // inline style 优先级高于 .react-flow__edge-path 的 class 规则
           strokeWidth: `${strokeWidth}px`,
-          strokeDasharray: isFlowing ? '10 6' : 'none',
-          animation: isFlowing ? 'edgeFlow 0.35s linear infinite' : 'none',
+          // 虚线周期必须随线宽放大：早前固定 '10 6'（周期 16）在真实线宽只有
+          // 1px（被 CSS 覆盖时）看起来是清晰虚线；线宽恢复 8~12px 后，6px 的
+          // 间隔在粗线上几乎看不见，流动动画就「消失」了（用户实测反馈）。
+          // 取 30/20（周期 50）+ 关键帧 dashoffset -50，对 8~12px 线宽都明显。
+          strokeDasharray: isFlowing ? '30 20' : 'none',
+          animation: isFlowing ? 'edgeFlow 0.7s linear infinite' : 'none',
           opacity: pathOpacity,
         }}
       />

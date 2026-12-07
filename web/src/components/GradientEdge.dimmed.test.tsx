@@ -67,7 +67,7 @@ describe('GradientEdge flowDimmed', () => {
   it('未压暗的运行中边：渐变高亮 + 流动动画', async () => {
     const { container, root } = await renderEdge({ animated: true })
     const path = mainPath(container)
-    expect(path.style.strokeDasharray).toBe('10 6')
+    expect(path.style.strokeDasharray).toBe('30 20')
     expect(path.style.animation).toContain('edgeFlow')
     expect(path.style.opacity).toBe('1')
     await act(async () => root.unmount())
@@ -77,8 +77,8 @@ describe('GradientEdge flowDimmed', () => {
   it('flowHighlighted（选中链路上的常态边）：流动方向动画 + 加粗到 18', async () => {
     const { container, root } = await renderEdge({ flowHighlighted: true })
     const path = mainPath(container)
-    // 虚线沿 source→target 方向滚动，指示数据流向
-    expect(path.style.strokeDasharray).toBe('10 6')
+    // 虚线沿 source→target 方向滚动，指示数据流向（周期 30+20，随 8~12px 线宽放大）
+    expect(path.style.strokeDasharray).toBe('30 20')
     expect(path.style.animation).toContain('edgeFlow')
     // 高亮常态边：idle 档线宽，透明度提亮
     expect(mainPath(container).style.strokeWidth).toBe('8px')
