@@ -107,14 +107,22 @@ const GradientEdge = memo(({
         ? 'var(--edge-traversed)'
         : 'var(--edge-idle-arrow)'
 
-  // 连线加粗（屏幕恒定宽度，non-scaling-stroke 不受缩放影响）。
-  // 用户要求「再粗 5 倍」：×5 → idle 130 / traversed 155 / failed 170 / animated 185。
-  // 矢量效果 non-scaling-stroke 保证缩放画布时粗细恒定；箭头 marker 按
-  // strokeWidth 比例缩放，倍数同步下调以保持箭头视觉尺寸不变
-  const EDGE_WIDTH_SCALE = 5
-  const strokeWidth =
-    EDGE_WIDTH_SCALE *
-    (isFailed ? 34 : isAnimated ? 37 : isTraversed ? 31 : 26)
+  // 连线加粗。
+  // ⚠️ 必须走 **inline style**：React Flow 自带的
+  //   `.react-flow__edge-path { stroke-width: var(--xy-edge-stroke-width, ...) }`
+  // 会覆盖 SVG 的 stroke-width **属性**（CSS 优先级高于 presentation attribute）。
+  // 早前把 strokeWidth 写成 prop 渲染成属性，实测 computed style 恒为 1px——
+  // 无论参数调到 18/26/130/155，用户看到的都是 1px 细线（反复「线还是细」的真因）。
+  //
+  // 数值：以 1px 基线看，8~12px 已是显著加粗又不至于盖住节点：
+  //   idle 8 / traversed 10 / failed 11 / animated 12
+  const strokeWidth = isFailed
+    ? 11
+    : isAnimated
+      ? 12
+      : isTraversed
+        ? 10
+        : 8
   // 流动方向指示：运行中或处于选中节点的高亮链路上时，虚线沿
   // source→target 方向滚动（edgeFlow 关键帧驱动 dash offset）
   const isFlowing = isAnimated || isHighlighted
@@ -145,10 +153,9 @@ const GradientEdge = memo(({
           viewBox="0 0 10 10"
           refX="8"
           refY="5"
-          // marker 单位默认是 strokeWidth，线宽加大后倍数需同步下调，
-          // 否则箭头会被放大到盖住节点（1.6/5×185 ≈ 59px）
-          markerWidth={1.6 / EDGE_WIDTH_SCALE}
-          markerHeight={1.6 / EDGE_WIDTH_SCALE}
+          // marker 单位默认是 strokeWidth，线宽 8~12px → 箭头约 10~14px
+          markerWidth="1.2"
+          markerHeight="1.2"
           orient="auto-start-reverse"
         >
           <path d="M 0.8 1.2 L 8.8 5 L 0.8 8.8 z" fill={arrowFill} />
@@ -166,13 +173,16 @@ const GradientEdge = memo(({
         // 关联高亮压暗标记：单测断言用（样式走 style.opacity）
         data-flow-dimmed={isDimmed ? 'true' : undefined}
         stroke={stroke}
-        strokeWidth={strokeWidth}
+        // strokeWidth 不在这里写: 它会被 React Flow 的 CSS 规则覆盖，
+        // 必须放进 style（见上方常量注释）
         fill="none"
         strokeLinecap="round"
         strokeLinejoin="round"
         vectorEffect="non-scaling-stroke"
         markerEnd={`url(#arrow-${id})`}
         style={{
+          // inline style 优先级高于 .react-flow__edge-path 的 class 规则
+          strokeWidth: `${strokeWidth}px`,
           strokeDasharray: isFlowing ? '10 6' : 'none',
           animation: isFlowing ? 'edgeFlow 0.35s linear infinite' : 'none',
           opacity: pathOpacity,

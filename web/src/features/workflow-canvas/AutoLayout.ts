@@ -14,13 +14,11 @@ const TERMINAL_END = '__end__'
 
 const NODE_WIDTH = 220
 const NODE_HEIGHT = 100
-// 节点间距（用户 2026-12-07 反馈「节点之间的连线还是细」后的调整）：
-// 线宽已加到 130~185px（见 GradientEdge 的 EDGE_WIDTH_SCALE），但层间距原来只有
-// 64px —— 实测边的包围盒只有 1~27px 长，粗线几乎全被两侧节点盖住，看起来仍然
-// 「细」。把层间距放到 150px（≈ 最粗连线 185px 的可用区间）让线有空间显示。
-// NODE_SEP 同步 28 → 60，避免同层节点把纵向走线也压死。
-const RANK_SEP = 150
-const NODE_SEP = 60
+// 节点间距：2026-12-07 曾为「线太粗被节点遮挡」临时抬到 150/60。后来查明线宽
+// 其实一直被 React Flow 的 CSS 压成 1px（见 GradientEdge 的 strokeWidth 注释），
+// 真实线宽定为 8~12px 后不需要大间距，此处回调到接近原值（略松一点让连线更清晰）。
+const RANK_SEP = 80
+const NODE_SEP = 36
 
 // 分组内边距：与 GroupFrames 的画框口径精确对齐（AutoLayout.ts 与 GroupFrames.tsx
 // 的数值是一对契约，不得单方面改动）——FRAME_PAD(32) 为左右/底部内边距，顶部
