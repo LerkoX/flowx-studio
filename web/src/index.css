@@ -298,69 +298,11 @@
 }
 
 /* 连线流动动画：dashoffset 递减使虚线沿路径方向（source → target）流动。
-   dasharray 周期统一为 16（运行中 10+6，静态 3+13），保证循环无缝。 */
+   dasharray 周期统一为 16（运行中 10+6，静态 3+13），保证循环无缝。
+   perf：节点/连线的霓虹光晕层（大半径模糊 + filter）已删除——缩放/平移时
+   每帧重栅格化是画布卡顿的主要来源；状态提示改用描边 + 小半径阴影 + 流动动画 */
 @keyframes edgeFlow {
   to {
     stroke-dashoffset: -16;
-  }
-}
-
-/* 执行中连线的外层霓虹光晕：只做透明度呼吸，主线保持清晰 */
-.edge-neon-halo {
-  opacity: 0.18;
-  filter: blur(2.5px);
-  animation: edgeNeonPulse 1s ease-in-out infinite;
-  /* SVG 元素不能加 transform（会移动路径），只声明 will-change 让其独立合成 */
-  will-change: opacity;
-}
-
-@keyframes edgeNeonPulse {
-  0%, 100% {
-    opacity: 0.16;
-  }
-  50% {
-    opacity: 0.52;
-  }
-}
-
-/* 执行中节点外壳霓虹描边：**静态常亮，不做呼吸动画**。
-   原因：呼吸动画（opacity）要求该层每帧重新合成；而描边/光晕层带有大半径
-   高斯阴影，绘制面积远大于手机视口时浏览器不会把它稳定提升为合成层，
-   会退化成每帧主线程重绘（每节点每帧 7 次大半径高斯模糊、约 9.7M 像素），
-   表现为运行中的节点在画布上闪动（拖动时更明显）。
-   静态化后该层只栅格化一次，之后复用缓存位图。
-   → 日后若要恢复呼吸效果，请连同「降低栅格化成本」一起做（见改动记录）。 */
-.node-neon-ring {
-  /* 渐变描边的实现：整块渐变底 + 上层不透明节点卡片盖住中心，只露出外圈 2px。
-     ⚠ 不要改回 -webkit-mask + mask-composite 挖孔：在 React Flow 的 transform
-     视口里 mask 每帧都要重新栅格化，叠加大半径 box-shadow 会触发 Chromium
-     的整层白闪（画布全白抽帧）。 */
-  background: linear-gradient(
-    135deg,
-    rgba(103, 232, 249, 1),
-    rgba(34, 211, 238, 1) 40%,
-    rgba(168, 85, 247, 0.95)
-  );
-  box-shadow:
-    0 0 20px rgba(34, 211, 238, 1),
-    0 0 44px rgba(34, 211, 238, 0.8),
-    0 0 76px rgba(168, 85, 247, 0.6);
-  /* 静态亮度取原呼吸区间 0.55↔1 的中值偏上，观感接近「呼吸的中间态」 */
-  opacity: 0.8;
-}
-
-/* 执行中节点的外层光晕：同样静态常亮（不再与大半径阴影一起逐帧重绘）。 */
-.node-neon-halo {
-  box-shadow:
-    0 0 44px 8px rgba(34, 211, 238, 0.9),
-    0 0 108px 24px rgba(168, 85, 247, 0.7);
-  opacity: 0.8;
-}
-
-/* 无障碍：用户要求减少动效时连运行中连线也不再呼吸（节点光效已是静态） */
-@media (prefers-reduced-motion: reduce) {
-  .edge-neon-halo {
-    animation: none;
-    opacity: 0.9;
   }
 }

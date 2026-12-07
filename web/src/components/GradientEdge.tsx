@@ -107,16 +107,16 @@ const GradientEdge = memo(({
         ? 'var(--edge-traversed)'
         : 'var(--edge-idle-arrow)'
 
-  // 连线加粗 3.5×（原 idle=4 / traversed=4.5 / failed=5 / animated=5.5）。
+  // 连线加粗（屏幕恒定宽度，non-scaling-stroke 不受缩放影响）。
   // 矢量效果 non-scaling-stroke 保证缩放画布时粗细恒定；箭头 marker 按
-  // strokeWidth 比例缩放（markerWidth 3 ≈ 42px），随线宽自动放大
+  // strokeWidth 比例缩放（markerWidth 3 ≈ 54px），随线宽自动放大
   const strokeWidth = isFailed
-    ? 18
+    ? 22
     : isAnimated
-      ? 19
+      ? 23
       : isTraversed
-        ? 16
-        : 14
+        ? 20
+        : 18
   // 流动方向指示：运行中或处于选中节点的高亮链路上时，虚线沿
   // source→target 方向滚动（edgeFlow 关键帧驱动 dash offset）
   const isFlowing = isAnimated || isHighlighted
@@ -155,24 +155,10 @@ const GradientEdge = memo(({
         </marker>
       </defs>
 
-      {/* 执行中的底层霓虹光晕：主线仍负责精确路径，光晕只负责状态识别；
-          压暗边（不在选中节点的上下游路径上）不渲染光晕 */}
-      {isAnimated && !isDimmed && (
-        <path
-          className="edge-neon-halo"
-          d={edgePath}
-          stroke={`url(#gradient-${id})`}
-          strokeWidth={42}
-          fill="none"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          vectorEffect="non-scaling-stroke"
-          pointerEvents="none"
-        />
-      )}
-
       {/* 连线：运行中 dasharray 周期为 16，配合 edgeFlow 关键帧沿路径方向流动；
-          已流过（两端均成功）、失败、未执行均为实线无动画 */}
+          已流过（两端均成功）、失败、未执行均为实线无动画。
+          perf：不加霓虹光晕路径 / drop-shadow filter——缩放画布时 SVG filter 与
+          大半径描边每帧重绘，是画布卡顿来源之一；状态靠线宽 + 颜色 + 流动动画表达 */}
       <path
         id={id}
         className="react-flow__edge-path"
@@ -187,14 +173,6 @@ const GradientEdge = memo(({
         vectorEffect="non-scaling-stroke"
         markerEnd={`url(#arrow-${id})`}
         style={{
-          // 压暗边同时去掉光晕（drop-shadow），避免背景边抢视线
-          filter: isDimmed
-            ? 'none'
-            : isAnimated
-              ? 'drop-shadow(0 0 4px rgba(34,211,238,0.75)) drop-shadow(0 0 8px rgba(168,85,247,0.45))'
-              : isFailed
-                ? 'drop-shadow(0 0 4px rgba(251,113,133,0.35))'
-                : 'none',
           strokeDasharray: isFlowing ? '10 6' : 'none',
           animation: isFlowing ? 'edgeFlow 0.35s linear infinite' : 'none',
           opacity: pathOpacity,

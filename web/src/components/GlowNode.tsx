@@ -12,7 +12,6 @@ import { getCurrentTheme } from '@/utils/theme'
 import ModuleNodeWidget, { buildWidgetUrl } from '@/components/ModuleNodeWidget'
 import NodeEmptyState from '@/components/NodeEmptyState'
 import OutputExplorer from '@/components/OutputExplorer'
-import { useCanvasOverview, useOverviewTitleScale } from '@/features/workflow-canvas/useCanvasOverview'
 import type { NodeWidgetExecution, NodeWidgetParamSource, NodeWidgetProps } from '@/types/nodeWidget'
 import type { NodeUIConfig } from '@/types/node'
 import type { NodePreview, NodeRuntimeData } from '@/types/workflow'
@@ -144,8 +143,6 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
     ? { ...statusConfig[status], color: statusColorsLight[status] }
     : statusConfig[status]
   const isMobile = useIsMobile()
-  const overviewMode = useCanvasOverview(isMobile)
-  const overviewTitleScale = useOverviewTitleScale(isMobile)
 
   const hasUI = !!(nodeData.ui?.entry && nodeData.nodeDbId)
   // 执行器徽章：名称/类型/来源/实例详情与输出完整性提示（画布注入）
@@ -360,18 +357,10 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
         </>
       )}
 
-      {/* 执行中霓虹描边 + 外层光晕：静态常亮，让运行态在画布上一眼可见。
-          ⚠ 不要给这两层加 opacity 呼吸动画：它们带大半径高斯阴影，面积远大于
-          手机视口时浏览器不会稳定提升为合成层，会退化成每帧重绘（手机上表现
-          为节点闪动）。详见 index.css 中 .node-neon-ring 的注释。
-          实现要点：描边层现在是「渐变底」+ 下方不透明卡片盖住中心，只露出外圈 2px，
-          因此节点卡片必须保持不透明底色（见下方 bg-[var(--node-surface)]）。 */}
-      {status === 'running' && (
-        <>
-          <div className="node-neon-halo absolute -inset-[6px] rounded-[26px] pointer-events-none" />
-          <div className="node-neon-ring absolute -inset-[2px] rounded-[22px] pointer-events-none" />
-        </>
-      )}
+      {/* 运行/失败状态提示（perf：替代原霓虹光晕方案）。
+          旧方案（大半径多层 box-shadow 光晕层）在缩放/平移时每帧重栅格化，是画布
+          卡顿的主要来源之一；现改为实线描边 + 单层小半径阴影（见下方节点主体
+          border/boxShadow），缩放期间纯 GPU 合成、零重绘。 */}
 
       {/* 节点主体。
           ⚠ 这里不能用 backdrop-blur：卡片底下就是正在发光的运行态图层，
@@ -383,7 +372,13 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
           relative rounded-[20px] p-3
           bg-[var(--node-surface)] border border-white/10
           transition-colors duration-300
-          ${selected ? 'border-[color:var(--brand-primary)]' : ''}
+          ${selected
+            ? 'border-[color:var(--brand-primary)]'
+            : status === 'running'
+              ? 'border-[color:var(--status-running)]'
+              : status === 'failed'
+                ? 'border-[color:var(--status-error)]'
+                : ''}
           ${hasUI
             ? 'min-w-[140px]'
             : isMobile
@@ -401,11 +396,10 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
             'inset 0 1px 0 rgb(var(--color-ink) / 0.05)',
             selected ? '0 0 0 1px var(--brand-primary), 0 0 18px -2px var(--brand-secondary)' : '',
             status === 'running'
-              ? // 静态边缘光：光效层已静态化（无呼吸动画）
-                '0 0 44px rgba(34,211,238,0.9), 0 0 92px rgba(34,211,238,0.5), 0 0 144px rgba(168,85,247,0.45)'
+              ? // 运行中：单层小半径阴影（perf：替代原 44/92/144px 三层大模糊光晕）
+                '0 0 12px rgba(34,211,238,0.55)'
               : status === 'failed'
-                ? // 失败是终态：静态红光常亮
-                  '0 0 44px rgba(251,113,133,0.9), 0 0 92px rgba(251,113,133,0.55)'
+                ? '0 0 12px rgba(251,113,133,0.55)'
                 : '',
           ]
             .filter(Boolean)
@@ -437,84 +431,33 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
             <span className={`text-on-accent ${isMobile ? 'text-base' : 'text-lg'}`}>
               {nodeData.icon || '◆'}
             </span>
-            {/* 概览模式下隐藏文字状态徽章，用状态色点保留运行状态识别 */}
-            {overviewMode && (
-              <span
-                className="absolute -right-0.5 -bottom-0.5 w-2.5 h-2.5 rounded-full border border-black/40"
-                style={{ background: config.color }}
-                title={status}
-              />
-            )}
           </div>
 
           <div className="flex-1 min-w-0">
             {/* 名称行：显示名（YAML Nodes.<id>.name，缺省回退图标签）+ 节点实例 ID 标签 */}
             <div className="flex items-center gap-1.5 min-w-0">
               <div
-                className={`text-white/90 font-semibold ${isMobile ? 'text-sm' : 'text-base'} ${
-                  overviewMode ? 'min-w-0 max-w-full break-words line-clamp-2' : 'truncate'
-                }`}
-                style={
-                  overviewTitleScale > 1
-                    ? {
-                        // 宽度补偿：布局宽度除以放大倍数，scale 后视觉宽度恰好
-                        // 等于节点内容区，放大不横向溢出；长名在框内折行（最多两行）
-                        width: `${100 / overviewTitleScale}%`,
-                        maxWidth: `${100 / overviewTitleScale}%`,
-                        transform: `scale(${overviewTitleScale})`,
-                        transformOrigin: 'left top',
-                        // 阴影随主题翻转：浅色下深色文字压黑色阴影会发糊，改用白色晕
-                        textShadow: isLight
-                          ? '0 1px 4px rgba(255, 255, 255, 0.7)'
-                          : '0 1px 6px rgba(0, 0, 0, 0.85)',
-                      }
-                    : undefined
-                }
+                className={`text-white/90 font-semibold truncate ${isMobile ? 'text-sm' : 'text-base'}`}
               >
                 {name}
               </div>
               <span
                 className={`px-1 py-px rounded bg-white/5 border border-white/10 text-white/35
-                            font-mono flex-shrink-0 ${overviewMode ? 'invisible' : ''}
+                            font-mono flex-shrink-0
                             ${isMobile ? 'text-[9px]' : 'text-[10px]'}`}
               >
                 {nodeData.id}
               </span>
             </div>
-            {/* 概览模式（缩小画布）下额外显示一行「实例 ID · 节点包类型」：
-                与标题同一套反向放大样式，缩小时仍可读（用户要求节点类型 label 常显） */}
-            {overviewMode && (
-              <div
-                className={`text-white/50 font-mono mt-0.5 break-words line-clamp-2
-                            ${isMobile ? 'text-[11px]' : 'text-[13px]'}`}
-                style={
-                  overviewTitleScale > 1
-                    ? {
-                        width: `${100 / overviewTitleScale}%`,
-                        maxWidth: `${100 / overviewTitleScale}%`,
-                        transform: `scale(${overviewTitleScale})`,
-                        transformOrigin: 'left top',
-                        // 阴影随主题翻转：浅色下深色文字压黑色阴影会发糊，改用白色晕
-                        textShadow: isLight
-                          ? '0 1px 4px rgba(255, 255, 255, 0.7)'
-                          : '0 1px 6px rgba(0, 0, 0, 0.85)',
-                      }
-                    : undefined
-                }
-              >
-                {nodeData.id}
-                {nodeData.nodeRef ? ` · ${nodeData.nodeRef}` : ''}
-              </div>
-            )}
             {description && (
               <div
-                className={`text-white/40 truncate mt-0.5 ${overviewMode ? 'invisible' : ''}
+                className={`text-white/40 truncate mt-0.5
                             ${isMobile ? 'text-[11px]' : 'text-[13px]'}`}
               >
                 {description}
               </div>
             )}
-            <div className={`flex items-center gap-1.5 mt-1.5 flex-wrap ${overviewMode ? 'invisible' : ''}`}>
+            <div className={`flex items-center gap-1.5 mt-1.5 flex-wrap`}>
               {language && (
                 <span className={`px-1.5 py-0.5 rounded-full bg-white/5 text-white/50 border border-white/10
                                   ${isMobile ? 'text-[10px]' : 'text-[11px]'}`}>
