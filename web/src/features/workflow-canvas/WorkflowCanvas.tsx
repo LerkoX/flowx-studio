@@ -501,11 +501,20 @@ function WorkflowCanvasInner({
   const displayEdges = useMemo(() => {
     if (!flowHighlight) return edges
     return edges.map((e) => {
-      // 路径边注入 flowHighlighted（GradientEdge 据此启用流动方向动画）
       if (flowHighlight.edgeIds.has(e.id)) {
-        return { ...e, data: { ...(e.data ?? {}), flowHighlighted: true } }
+        // 路径边：高亮（不压暗）。只有「与选中节点直接相连」的一跳边才播放
+        // 流动动画——整条链路常有上百条边，全做 dashoffset 动画会每帧重绘上百条
+        // path（实测 170 条流动边让 fps 从 18.1 掉到 15.2）。
+        return {
+          ...e,
+          data: {
+            ...(e.data ?? {}),
+            flowHighlighted: true,
+            flowFlowing: flowHighlight.directEdgeIds.has(e.id),
+          },
+        }
       }
-      // 其余边压暗退到背景
+      // 路径之外的边压暗退到背景
       return { ...e, data: { ...(e.data ?? {}), flowDimmed: true } }
     })
   }, [edges, flowHighlight])

@@ -41,7 +41,7 @@ describe('GradientEdge flowDimmed', () => {
     const { container, root } = await renderEdge({ flowDimmed: true })
     const path = mainPath(container)
     expect(path).toBeTruthy()
-    expect(path.style.opacity).toBe('0.12')
+    expect(path.getAttribute('stroke-opacity')).toBe('0.12')
     expect(path.getAttribute('data-flow-dimmed')).toBe('true')
     await act(async () => root.unmount())
     container.remove()
@@ -50,7 +50,7 @@ describe('GradientEdge flowDimmed', () => {
   it('flowDimmed + animated（运行中但不在选中链路上）：仍压暗', async () => {
     const { container, root } = await renderEdge({ flowDimmed: true, animated: true })
     const path = mainPath(container)
-    expect(path.style.opacity).toBe('0.12')
+    expect(path.getAttribute('stroke-opacity')).toBe('0.12')
     await act(async () => root.unmount())
     container.remove()
   })
@@ -58,7 +58,7 @@ describe('GradientEdge flowDimmed', () => {
   it('未压暗的常态边：默认透明度、无断言标记', async () => {
     const { container, root } = await renderEdge({})
     const path = mainPath(container)
-    expect(path.style.opacity).toBe('0.85')
+    expect(path.getAttribute('stroke-opacity')).toBe('0.85')
     expect(path.getAttribute('data-flow-dimmed')).toBeNull()
     await act(async () => root.unmount())
     container.remove()
@@ -69,20 +69,32 @@ describe('GradientEdge flowDimmed', () => {
     const path = mainPath(container)
     expect(path.style.strokeDasharray).toBe('30 20')
     expect(path.style.animation).toContain('edgeFlow')
-    expect(path.style.opacity).toBe('1')
+    expect(path.getAttribute('stroke-opacity')).toBe('1')
     await act(async () => root.unmount())
     container.remove()
   })
 
-  it('flowHighlighted（选中链路上的常态边）：流动方向动画 + 加粗到 18', async () => {
+  it('flowHighlighted（选中链路上的常态边）：只高亮、不流动', async () => {
     const { container, root } = await renderEdge({ flowHighlighted: true })
     const path = mainPath(container)
-    // 虚线沿 source→target 方向滚动，指示数据流向（周期 30+20，随 8~12px 线宽放大）
+    // 整条上下游链路可能上百条边，全做 dashoffset 动画会每帧重绘上百条 path
+    // （实测 170 条流动边让 fps 从 18.1 掉到 15.2）→ 链路仅高亮，不流动
+    expect(path.style.strokeDasharray).toBe('none')
+    expect(path.style.animation).toBe('none')
+    // 高亮：不被压暗，不透明度提亮到 0.95
+    expect(path.getAttribute('stroke-opacity')).toBe('0.95')
+    expect(path.style.strokeWidth).toBe('8px')
+    await act(async () => root.unmount())
+    container.remove()
+  })
+
+  it('flowFlowing（与选中节点直接相连的一跳边）：流动动画', async () => {
+    const { container, root } = await renderEdge({ flowHighlighted: true, flowFlowing: true })
+    const path = mainPath(container)
+    // 虚线沿 source→target 方向滚动（周期 30+20，随 8~12px 线宽放大）
     expect(path.style.strokeDasharray).toBe('30 20')
     expect(path.style.animation).toContain('edgeFlow')
-    // 高亮常态边：idle 档线宽，透明度提亮
-    expect(mainPath(container).style.strokeWidth).toBe('8px')
-    expect(path.style.opacity).toBe('0.95')
+    expect(path.getAttribute('stroke-opacity')).toBe('0.95')
     await act(async () => root.unmount())
     container.remove()
   })

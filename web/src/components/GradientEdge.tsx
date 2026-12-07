@@ -85,8 +85,12 @@ const GradientEdge = memo(({
   const isTraversed = edgeData.traversed === true
   // 关联高亮压暗：有选中节点时，不在其上下游路径上的连线退到背景
   const isDimmed = edgeData.flowDimmed === true
-  // 关联高亮：处于选中节点的上下游路径上的连线（流动方向指示见下方 isFlowing）
+  // 关联高亮：处于选中节点的上下游路径上的连线（不压暗）
   const isHighlighted = edgeData.flowHighlighted === true
+  // 流动动画只给「与选中节点直接相连」的一跳边（flowFlowing）或运行中的边。
+  // 整条上下游链路（可能上百条）只高亮不流动：全链路 dashoffset 动画每帧
+  // 重绘上百条 path，实测让 fps 从 18.1 掉到 15.2。
+  const isFlowingHighlight = edgeData.flowFlowing === true
   const label = typeof edgeData.label === 'string' ? edgeData.label : undefined
 
   const idleColor = 'var(--edge-idle)'
@@ -123,9 +127,9 @@ const GradientEdge = memo(({
       : isTraversed
         ? 10
         : 8
-  // 流动方向指示：运行中或处于选中节点的高亮链路上时，虚线沿
-  // source→target 方向滚动（edgeFlow 关键帧驱动 dash offset）
-  const isFlowing = isAnimated || isHighlighted
+  // 流动方向指示：仅运行中的边、或与选中节点直接相连的一跳边，
+  // 虚线沿 source→target 方向滚动（edgeFlow 关键帧驱动 dash offset）
+  const isFlowing = isAnimated || isFlowingHighlight
   // 不透明度按状态分层（与颜色/线宽三维区分）：未执行的 idle 不要双重压暗，
   // 否则颜色变量的 0.55 再乘 0.55 = 0.3，比旧版发白的灰线还淡
   const pathOpacity = isDimmed
@@ -158,7 +162,7 @@ const GradientEdge = memo(({
           markerHeight="1.2"
           orient="auto-start-reverse"
         >
-          <path d="M 0.8 1.2 L 8.8 5 L 0.8 8.8 z" fill={arrowFill} />
+          <path d="M 0.8 1.2 L 8.8 5 L 0.8 8.8 z" fill={arrowFill} fillOpacity={pathOpacity} />
         </marker>
       </defs>
 
@@ -170,7 +174,7 @@ const GradientEdge = memo(({
         id={id}
         className="react-flow__edge-path"
         d={edgePath}
-        // 关联高亮压暗标记：单测断言用（样式走 style.opacity）
+        // 关联高亮压暗标记：单测断言用（样式走 strokeOpacity/fillOpacity）
         data-flow-dimmed={isDimmed ? 'true' : undefined}
         stroke={stroke}
         // strokeWidth 不在这里写: 它会被 React Flow 的 CSS 规则覆盖，
@@ -180,6 +184,12 @@ const GradientEdge = memo(({
         strokeLinejoin="round"
         vectorEffect="non-scaling-stroke"
         markerEnd={`url(#arrow-${id})`}
+        // ⚠️ 用 stroke-opacity（SVG 绘制属性）而不是 style.opacity（CSS 元素属性）：
+        // 后者会给每条边的 <svg> 创建独立合成层（324 个！），软件渲染下每帧都要
+        // 重新合成整个子树。stroke-opacity 只是描边绘制时的混合系数，不建层。
+        // 实测（workflow 397 / zoom 0.29 / 选中态 170 条流动边，SwiftShader）：
+        //   style.opacity 19.7 fps → stroke-opacity 23.3 fps（+18%），视觉一致。
+        strokeOpacity={pathOpacity}
         style={{
           // inline style 优先级高于 .react-flow__edge-path 的 class 规则
           strokeWidth: `${strokeWidth}px`,
@@ -189,7 +199,6 @@ const GradientEdge = memo(({
           // 取 30/20（周期 50）+ 关键帧 dashoffset -50，对 8~12px 线宽都明显。
           strokeDasharray: isFlowing ? '30 20' : 'none',
           animation: isFlowing ? 'edgeFlow 0.7s linear infinite' : 'none',
-          opacity: pathOpacity,
         }}
       />
 

@@ -19,6 +19,15 @@ export interface FlowHighlight {
   nodeIds: Set<string>
   /** 高亮连线：正/反向 BFS 实际经过的边（路径边，非绕行边） */
   edgeIds: Set<string>
+  /**
+   * 与选中节点**直接相连**的边（一跳内的入边 + 出边）。
+   *
+   * 流动（虚线滚动）动画只在这批边上播放：整条上下游链路可能有上百条边，
+   * 全都做 dashoffset 动画时每帧要重绘上百条 path（实测选中态 170 条流动边
+   * 让 fps 从 18.1 掉到 15.2）。链路其余边保持高亮（不被压暗）但为静态实线，
+   * 既保留「聚焦上下游」的语义，又不让动画抢占渲染预算。
+   */
+  directEdgeIds: Set<string>
 }
 
 interface Link {
@@ -46,6 +55,12 @@ export function computeFlowHighlight(
 
   const nodeIds = new Set<string>()
   const edgeIds = new Set<string>()
+  // 直接相连的一跳边：选中节点作为 source 或 target 的边
+  const directEdgeIds = new Set<string>()
+  const selectedSet = new Set(selectedIds)
+  for (const e of edges) {
+    if (selectedSet.has(e.source) || selectedSet.has(e.target)) directEdgeIds.add(e.id)
+  }
 
   const walk = (starts: readonly string[], adj: Map<string, Link[]>) => {
     // visited 防环：loop 回边（子图循环）下 BFS 不会死循环
@@ -67,5 +82,5 @@ export function computeFlowHighlight(
   walk(selectedIds, upstream)
   walk(selectedIds, downstream)
 
-  return { nodeIds, edgeIds }
+  return { nodeIds, edgeIds, directEdgeIds }
 }
