@@ -444,6 +444,7 @@ function WorkflowCanvasInner({
       const next = bigEnough && nextLowZoomState(zoom, low)
       if (next === low) return
       low = next
+      lodToggleAtRef.current = Date.now()
       if (low) {
         root.setAttribute('data-zoom-low', '1')
       } else {
@@ -553,6 +554,11 @@ function WorkflowCanvasInner({
   // 连续重排合并：窗口内的多次重排落地只取景一次（收缩动画期间 ResizeObserver
   // 连续上报 → 多轮重排，逐轮取景会连续拽动视野）
   const refitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // LOD 切换时刻：切换会让节点 measured 尺寸在 intrinsic 与实际之间换位，
+  // 从而换代 measuredSizeKey。这类尺寸差异是纯显示层的（LOD 只在极低缩放
+  // 生效、看不清细节），不得用它触发 ELK 全图重排——否则用户放大看到内容
+  // 的瞬间，整图会被重新布局（跳闪）。
+  const lodToggleAtRef = useRef(0)
   const scheduleRefit = useCallback(() => {
     if (refitTimerRef.current) clearTimeout(refitTimerRef.current)
     refitTimerRef.current = setTimeout(() => {
@@ -1275,6 +1281,18 @@ function WorkflowCanvasInner({
     // 收缩/展开是 300ms 的 CSS 过渡，ResizeObserver 期间会上报一长串中间尺寸；
     // 防抖到尺寸稳定后再跑 ELK，避免中间态布局反复抢占最终布局
     const timer = setTimeout(() => {
+      // LOD 切换引起的尺寸换代直接记账吸收，不跑 ELK：
+      // content-visibility:hidden 时节点盒子由 contain-intrinsic-size 接管，
+      // 与真实 measured 必然有差异（实测真实高度 318~818、宽 286~366），
+      // 换位瞬间的 measuredSizeKey 换代是纯显示层变化。若照常重排，用户
+      // 放大到能看到内容的同一帧整图会被重新布局 → 可见的跳闪。
+      // 仅适用于「已有实测布局落地」（layoutKeyRef 非空）之后——首轮
+      // 估算→实测重排是画布可用性命脉，绝不能吸收。
+      const lodWindowMs = 1500
+      if (layoutKeyRef.current !== '' && Date.now() - lodToggleAtRef.current < lodWindowMs) {
+        layoutKeyRef.current = measuredSizeKey
+        return
+      }
       // 领票时刻 = 真正发起布局的时刻（不是调度时刻）：防抖窗口内可能有更新的
       // 图重建布局已经发起，票号顺序必须反映真实的请求先后
       const ticket = claimLayoutTicket()

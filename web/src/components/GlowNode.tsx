@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { motion } from 'framer-motion'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
@@ -126,6 +126,14 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   const { t } = useTranslation()
   const nodeData = data as unknown as GlowNodeData
   const { name, description, language, accentColor = '#6366f1' } = nodeData
+  // 低缩放 LOD 占位块取色（perf）：content-visibility 加在 React Flow 的节点容器
+  // （.react-flow__node，本组件的父级）上，而 CSS 变量只向下继承——因此把节点的
+  // accentColor 回写到父级节点的 --node-accent，占位框才能与节点自身配色一致。
+  const rootRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const parent = rootRef.current?.parentElement
+    if (parent) parent.style.setProperty('--node-accent', accentColor)
+  }, [accentColor])
   // 节点**原始**状态（透传给 widget / 空态映射）：回放态可能是 pending/cancelled/
   // paused 等画布态之外的取值，不能在这里就归约成 idle，否则 widget 与空态会把
   // 「已取消/已暂停」误报成「尚未执行」
@@ -340,6 +348,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
 
   return (
     <motion.div
+      ref={rootRef}
       className="relative"
       // 选中态标记：单测/自动化（E2E）断言用，不参与样式
       data-selected={selected ? 'true' : undefined}
