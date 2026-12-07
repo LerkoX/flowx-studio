@@ -26,6 +26,8 @@ import {
   visibleWorldRect,
   type NodeWorldRect,
   type RelayoutRefitInput,
+  nodeIntersectsViewport,
+  CANVAS_OFFSCREEN_PAD,
 } from './canvasViewport'
 
 const CONTENT_16970 = { x: 0, y: 0, width: 16970, height: 6309 }
@@ -265,5 +267,56 @@ describe('nextLowZoomState（低缩放 LOD 迟滞）', () => {
     // 已进入低缩放：高于退出阈值才恢复
     expect(nextLowZoomState(CANVAS_LOD_EXIT_ZOOM - 0.01, true)).toBe(true)
     expect(nextLowZoomState(CANVAS_LOD_EXIT_ZOOM, true)).toBe(false)
+  })
+})
+
+describe('nodeIntersectsViewport（视口外节点裁剪，perf P-VP）', () => {
+  const visible = { x: 0, y: 0, width: 1000, height: 800 }
+
+  it('完全在视口内的节点命中', () => {
+    expect(nodeIntersectsViewport({ x: 100, y: 100, width: 300, height: 400 }, visible)).toBe(true)
+  })
+
+  it('远离视口（超出外扩）的节点不命中', () => {
+    expect(
+      nodeIntersectsViewport(
+        { x: visible.width + CANVAS_OFFSCREEN_PAD + 10, y: 0, width: 300, height: 400 },
+        visible,
+      ),
+    ).toBe(false)
+    expect(
+      nodeIntersectsViewport(
+        { x: -CANVAS_OFFSCREEN_PAD - 500, y: 0, width: 300, height: 400 },
+        visible,
+      ),
+    ).toBe(false)
+  })
+
+  it('跨越边界但仍有重叠的节点命中（部分可见）', () => {
+    expect(
+      nodeIntersectsViewport({ x: visible.width - 50, y: 100, width: 300, height: 400 }, visible),
+    ).toBe(true)
+  })
+
+  it('外扩 padding 让即将进入视口的节点提前渲染', () => {
+    const justOutside = { x: visible.width + 100, y: 100, width: 300, height: 400 }
+    expect(nodeIntersectsViewport(justOutside, visible, 400)).toBe(true)
+    expect(nodeIntersectsViewport(justOutside, visible, 50)).toBe(false)
+  })
+
+  it('默认外扩量 CANVAS_OFFSCREEN_PAD = 400', () => {
+    expect(CANVAS_OFFSCREEN_PAD).toBe(400)
+    expect(
+      nodeIntersectsViewport(
+        { x: visible.width + CANVAS_OFFSCREEN_PAD - 1, y: 0, width: 10, height: 10 },
+        visible,
+      ),
+    ).toBe(true)
+    expect(
+      nodeIntersectsViewport(
+        { x: visible.width + CANVAS_OFFSCREEN_PAD + 1, y: 0, width: 10, height: 10 },
+        visible,
+      ),
+    ).toBe(false)
   })
 })

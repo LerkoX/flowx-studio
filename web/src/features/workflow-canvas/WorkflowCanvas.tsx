@@ -28,6 +28,8 @@ import {
   CANVAS_LOD_MIN_NODES,
   canvasFitPadding,
   nextLowZoomState,
+  nodeIntersectsViewport,
+  visibleWorldRect,
   shouldRefitAfterRelayout,
   viewportForContent,
   type CanvasBounds,
@@ -480,6 +482,70 @@ function WorkflowCanvasInner({
       if (raf) cancelAnimationFrame(raf)
     }
   }, [flowStore])
+  // ---- 视口外节点裁剪（perf P-VP：放大过程中的绘制/布局治理）----
+  // 用户最常遇到的卡顿动作是「全览（zoom 0.063）→ 连点放大」：这一瞬间 233 个
+  // 节点的完整内容（195 图 + 9 视频 + 全部表单）同时从 LOD 占位块恢复渲染。
+  // 实测该动作基线 24.3 fps → 视口外节点 visibility:hidden 后 33.9 fps（+40%）。
+  //
+  // 用 visibility 而非 content-visibility：后者必须配 contain-intrinsic-size，
+  // 而它参与布局并被 xyflow 的 ResizeObserver 读回 measured，形成尺寸收缩的
+  // 反馈回路（实测 286×318 → 83×92 → 23×26 逐帧塌陷）。visibility 保留布局
+  // 尺寸，measured / fitView / getNodesBounds 全部不受影响，只跳过绘制。
+  //
+  // 与 LOD 互补：LOD 管全览缩小（所有节点都在视口内），本机制管中/大缩放。
+  // 直接写 DOM inline style（零 React 重渲染），状态记在 dataset 上避免重复写。
+  useEffect(() => {
+    const root = canvasRootRef.current
+    if (!root) return
+    let raf = 0
+    const sync = () => {
+      raf = 0
+      const state = flowStore.getState()
+      const [tx, ty, zoom] = state.transform
+      const visible = visibleWorldRect(
+        { x: tx, y: ty, zoom },
+        { width: root.clientWidth, height: root.clientHeight },
+      )
+      if (!visible) return
+      root.querySelectorAll<HTMLElement>('.react-flow__node').forEach((el) => {
+        const id = el.getAttribute('data-id')
+        if (!id) return
+        const node = state.nodeLookup.get(id) as
+          | (Node & {
+              internals?: { positionAbsolute?: { x: number; y: number } }
+              dragging?: boolean
+              measured?: { width?: number; height?: number }
+            })
+          | undefined
+        if (!node || node.hidden) return
+        const pos = node.internals?.positionAbsolute ?? node.position
+        const w = node.measured?.width ?? 0
+        const h = node.measured?.height ?? 0
+        // 选中/拖拽中的节点强制渲染：隐藏会破坏拖拽跟随与选中框
+        const keep = node.selected === true || node.dragging === true
+        const inside =
+          keep || nodeIntersectsViewport({ x: pos.x, y: pos.y, width: w, height: h }, visible)
+        const wasCulled = el.dataset.offscreenCulled === '1'
+        if (inside === !wasCulled) return
+        if (inside) {
+          el.style.visibility = ''
+          delete el.dataset.offscreenCulled
+        } else {
+          el.style.visibility = 'hidden'
+          el.dataset.offscreenCulled = '1'
+        }
+      })
+    }
+    sync()
+    const unsub = flowStore.subscribe(() => {
+      if (!raf) raf = requestAnimationFrame(sync)
+    })
+    return () => {
+      unsub()
+      if (raf) cancelAnimationFrame(raf)
+    }
+  }, [flowStore])
+
   const [, setSelectedNode] = useState<string | null>(null)
 
   // ---- 选中节点关联高亮（点节点突出全上下游链路）----

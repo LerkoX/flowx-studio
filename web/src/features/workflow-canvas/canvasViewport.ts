@@ -43,6 +43,42 @@ export const CANVAS_LOD_EXIT_ZOOM = 0.1
 /** 启用 LOD 所需的最小节点数（小图不隐藏内容，避免「放大了却不显示」） */
 export const CANVAS_LOD_MIN_NODES = 80
 
+/**
+ * 视口外节点裁剪（perf P-VP，2026-12-07）。
+ *
+ * 实测场景（workflow 397：233 节点 / 324 边 / headless SwiftShader）：
+ * 「全览 zoom0.063 → 连点放大 12 档到 0.56」是用户最常遇到的卡顿动作——
+ * 这一瞬间 233 个节点的完整内容（195 图 + 9 视频 + 全部表单）同时从
+ * LOD 占位块恢复渲染。基线 24.3 fps → 视口外节点 visibility:hidden 后 33.9 fps（+40%）。
+ *
+ * 为什么是 visibility 而不是 content-visibility：后者必须配 contain-intrinsic-size，
+ * 而它参与布局并被 xyflow 的 ResizeObserver 读回 measured，形成**尺寸收缩的反馈回路**。
+ * visibility:hidden 保留布局尺寸（measured/fitView 都正确），只跳过绘制。
+ *
+ * 与 LOD 互补：LOD 管「全览缩小」（所有节点都在视口内，裁剪无收益）；
+ * 本机制管「中/大缩放」（大部分节点在视口外）。
+ */
+export const CANVAS_OFFSCREEN_PAD = 400
+
+/**
+ * 节点矩形是否与可见世界矩形相交（4 边各外扩 pad 个 flow 单位）。
+ *
+ * 外扩让即将进入视口的节点提前渲染，避免平移/缩放时边缘节点"跳出来"。
+ * pad 取 400 flow px：zoom 0.4 下约 160 屏幕 px，足够覆盖一两帧的平移距离。
+ */
+export function nodeIntersectsViewport(
+  rect: NodeWorldRect,
+  visible: CanvasBounds,
+  pad: number = CANVAS_OFFSCREEN_PAD,
+): boolean {
+  return (
+    rect.x + rect.width >= visible.x - pad &&
+    rect.x <= visible.x + visible.width + pad &&
+    rect.y + rect.height >= visible.y - pad &&
+    rect.y <= visible.y + visible.height + pad
+  )
+}
+
 /** 低缩放 LOD 状态机：迟滞区间内保持上一状态 */
 export function nextLowZoomState(zoom: number, wasLow: boolean): boolean {
   return wasLow ? zoom < CANVAS_LOD_EXIT_ZOOM : zoom < CANVAS_LOD_ENTER_ZOOM
