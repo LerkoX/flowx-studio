@@ -106,6 +106,7 @@ description: 使用 FlowX Studio 编排与运行流水线。当用户要求创�
 
 ## 排障速查（实战经验）
 
+- **补救最小化原则（用户明确要求）**：修复失败时尽量不影响已生成（SUCCESS）的步骤——**禁止为了修一个失败节点去重置/重跑它的上游成功节点**。典型场景：下游节点报对象 `not found / 从未创建过`（服务端对象被 LRU 逐出/过期），**正解 = 新增一套 loader 节点（如 QwenTrLoad2/TeLoad2/VaeLoad2/Pipe2）+ 把失败节点的输入改接新 loader 的输出**，旧装配节点保持 SUCCESS 一字不动（2026-12-05 exec 2237 实战：H3 LRU 逐出 Qwen 对象后 GenS01Scene 404，新增 4 装配节点改接即跑通，全程未动任何已生成步骤）。
 - **画布钉住规则（用户口令触发，最高优先）**：用户说「钉住 / 钉在 exec <E> / 在这个画布上继续」后，该执行实例 <E> 的快照就是画布的唯一事实来源，此后一律遵守：① 加节点/改配置一律 `execution yaml --id <E>` 现拉快照 → 编辑 → `execution continue --id <E> --file <快照>`（要暂存不跑就加 `--no-run`）；② **禁止** `workflow create`（不新建工作流）、**禁止** `workflow update --file`（不写图纸定义）、**禁止** `workflow run`（不新建执行），运行一律 `execution continue --id <E>`；③ 编辑基座必须是现拉的执行快照（不依赖本地旧副本），旧 SUCCESS 节点一字不动；④ 用户说「解除钉住」后此规则失效，恢复常规流程。钉住期间把 exec id 记住，后续会话提到「这个画布」即指该执行快照。
 - **`workflow run` 不支持参数覆盖**：改参数要 `workflow update --file` 后重跑，不要找 run 的传参入口。
 - **流水线模板不支持字符串内嵌变量**（只有整值替换）——`"prefix-{{ Param.x }}-suffix"` 不生效，需要拼接就在节点侧做。
