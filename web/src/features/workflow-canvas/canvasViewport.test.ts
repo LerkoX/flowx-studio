@@ -258,9 +258,10 @@ describe('nextLowZoomState（低缩放 LOD 迟滞）', () => {
     expect(nextLowZoomState(CANVAS_LOD_ENTER_ZOOM - 0.01, false)).toBe(true)
     expect(nextLowZoomState(CANVAS_LOD_ENTER_ZOOM, false)).toBe(false)
     expect(nextLowZoomState(CANVAS_LOD_ENTER_ZOOM + 0.01, false)).toBe(false)
-    // 迟滞区间（0.28~0.34）：保持上一状态
-    expect(nextLowZoomState(0.31, false)).toBe(false)
-    expect(nextLowZoomState(0.31, true)).toBe(true)
+    // 迟滞区间（进入阈值~退出阈值）：保持上一状态
+    const mid = (CANVAS_LOD_ENTER_ZOOM + CANVAS_LOD_EXIT_ZOOM) / 2
+    expect(nextLowZoomState(mid, false)).toBe(false)
+    expect(nextLowZoomState(mid, true)).toBe(true)
     // 已进入低缩放：高于退出阈值才恢复
     expect(nextLowZoomState(CANVAS_LOD_EXIT_ZOOM - 0.01, true)).toBe(true)
     expect(nextLowZoomState(CANVAS_LOD_EXIT_ZOOM, true)).toBe(false)

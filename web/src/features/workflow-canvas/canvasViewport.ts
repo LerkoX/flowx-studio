@@ -20,13 +20,16 @@ export const CANVAS_MAX_ZOOM = 2
 /**
  * 低缩放 LOD 阈值（perf：大图全图取景的媒体光栅化治理，2026-12-07）。
  * 实测背景：233 节点画布全图取景 zoom≈0.06，610 img / 466 video 同时参与
- * 光栅化（位图内存 ~1.1GB），缩放每帧重合成 → 卡顿。zoom < 0.28 时节点内容
- * 物理上不足 70px 宽、完全不可读，此时 widget 内容区用 content-visibility:hidden
- * 整块跳过渲染（不卸载、状态保留、放大即恢复）。
- * 进入/退出不同阈值形成迟滞区间，避免停在临界点时反复切换。
+ * 光栅化（位图内存 ~1.1GB），缩放每帧重合成 → 卡顿。zoom 低于阈值时 widget
+ * 内容区用 content-visibility:hidden 整块跳过渲染（不卸载、状态保留、放大即恢复）。
+ *
+ * ⚠️ 阈值必须远低于「节点内容开始可读」的缩放（≈0.28，此时节点卡片已有
+ * 70px 宽）。首版取 0.28/0.34，结果用户放大到 0.3 仍看不到内容（迟滞区间卡住），
+ * 观感就是「放大了组件还是不显示」。现取 0.15/0.20：fit 全图（~0.06）时生效，
+ * 稍微放大一档就恢复；且该级别视口内节点数已大幅减少，光栅化压力自然下降。
  */
-export const CANVAS_LOD_ENTER_ZOOM = 0.28
-export const CANVAS_LOD_EXIT_ZOOM = 0.34
+export const CANVAS_LOD_ENTER_ZOOM = 0.15
+export const CANVAS_LOD_EXIT_ZOOM = 0.2
 
 /** 低缩放 LOD 状态机：迟滞区间内保持上一状态 */
 export function nextLowZoomState(zoom: number, wasLow: boolean): boolean {
