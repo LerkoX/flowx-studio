@@ -233,7 +233,10 @@ describe('折叠态下切换历史执行的画布间距', () => {
     await settle(300)
     await flushResize()
     const collapsedGap = rankGap()
-    expect(collapsedGap, '折叠后应按实测尺寸收紧间距').toBeLessThan(200)
+    // RANK_SEP 于 2026-12-07 从 64 提到 150（给 130~185px 的粗连线留空间），
+    // 折叠后的实测间距随之抬高到 ~210，阈值同步放宽；核心断言仍是「折叠后
+    // 明显小于展开时的 400+」
+    expect(collapsedGap, '折叠后应按实测尺寸收紧间距').toBeLessThan(300)
 
     // 选中历史执行（回放态，图按执行快照重建）：位置一度来自估算尺寸，
     // 实测尺寸重排必须重新跑一次，间距保持折叠值

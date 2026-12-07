@@ -14,8 +14,13 @@ const TERMINAL_END = '__end__'
 
 const NODE_WIDTH = 220
 const NODE_HEIGHT = 100
-const RANK_SEP = 64
-const NODE_SEP = 28
+// 节点间距（用户 2026-12-07 反馈「节点之间的连线还是细」后的调整）：
+// 线宽已加到 130~185px（见 GradientEdge 的 EDGE_WIDTH_SCALE），但层间距原来只有
+// 64px —— 实测边的包围盒只有 1~27px 长，粗线几乎全被两侧节点盖住，看起来仍然
+// 「细」。把层间距放到 150px（≈ 最粗连线 185px 的可用区间）让线有空间显示。
+// NODE_SEP 同步 28 → 60，避免同层节点把纵向走线也压死。
+const RANK_SEP = 150
+const NODE_SEP = 60
 
 // 分组内边距：与 GroupFrames 的画框口径精确对齐（AutoLayout.ts 与 GroupFrames.tsx
 // 的数值是一对契约，不得单方面改动）——FRAME_PAD(32) 为左右/底部内边距，顶部
