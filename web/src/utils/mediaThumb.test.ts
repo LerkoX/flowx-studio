@@ -7,9 +7,9 @@ const mediaVideo = '/api/v1/media/file?path=%2Fdata%2Fout.mp4'
 const mediaGif = '/api/v1/media/file?path=%2Fdata%2Fanim.gif'
 
 describe('withImageThumb', () => {
-  it('media/file 图片 URL 追加默认宽度 768', () => {
+  it('media/file 图片 URL 追加默认宽度 512', () => {
     expect(withImageThumb(mediaImg)).toBe(`${mediaImg}&w=${CANVAS_THUMB_WIDTH}`)
-    expect(withImageThumb(mediaJpg)).toBe(`${mediaJpg}&w=768`)
+    expect(withImageThumb(mediaJpg)).toBe(`${mediaJpg}&w=512`)
   })
 
   it('自定义宽度', () => {
