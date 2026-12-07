@@ -626,8 +626,10 @@ export default function WorkflowCanvasPage() {
       <AnimatePresence initial={false}>
         {!paramsPanelCollapsed && (
           <motion.div
+            // perf（2026-12-07）：去掉 backdrop-blur-2xl（400px 宽面板盖在画布上，
+            // 24px 模糊每帧重算 → 画布缩放 fps 腰斩）。改 92% 实色，视觉几乎无差。
             className="flex-shrink-0 border-l border-white/10
-                       bg-white/5 backdrop-blur-2xl flex flex-col"
+                       bg-panel/92 flex flex-col"
             initial={{ width: 0, opacity: 0 }}
             animate={{ width: 400, opacity: 1 }}
             exit={{ width: 0, opacity: 0 }}

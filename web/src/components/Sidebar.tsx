@@ -134,8 +134,11 @@ export default function Sidebar() {
   // 桌面端：悬浮展开侧边栏
   return (
     <motion.aside
+      // perf（2026-12-07）：去掉了 backdrop-blur-2xl。实测该模糊让画布缩放
+      // 从 36.6fps 掉到 12.7fps（blur 半径 24px，每帧重算背景模糊）——
+      // 它是全画布最大的单点性能杀手。改用接近不透明的面板色，视觉差异极小。
       className="fixed left-0 top-0 h-full z-40
-                 bg-white/5 backdrop-blur-2xl
+                 bg-panel/92
                  border-r border-white/10
                  flex flex-col"
       animate={{ width: collapsed ? 48 : 160 }}
