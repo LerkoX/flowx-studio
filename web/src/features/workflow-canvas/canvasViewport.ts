@@ -20,16 +20,28 @@ export const CANVAS_MAX_ZOOM = 2
 /**
  * 低缩放 LOD 阈值（perf：大图全图取景的媒体光栅化治理，2026-12-07）。
  * 实测背景：233 节点画布全图取景 zoom≈0.06，610 img / 466 video 同时参与
- * 光栅化（位图内存 ~1.1GB），缩放每帧重合成 → 卡顿。zoom 低于阈值时 widget
- * 内容区用 content-visibility:hidden 整块跳过渲染（不卸载、状态保留、放大即恢复）。
+ * 光栅化（位图内存 ~1.1GB），缩放每帧重合成 → 卡顿。
  *
- * ⚠️ 阈值必须远低于「节点内容开始可读」的缩放（≈0.28，此时节点卡片已有
- * 70px 宽）。首版取 0.28/0.34，结果用户放大到 0.3 仍看不到内容（迟滞区间卡住），
- * 观感就是「放大了组件还是不显示」。现取 0.15/0.20：fit 全图（~0.06）时生效，
- * 稍微放大一档就恢复；且该级别视口内节点数已大幅减少，光栅化压力自然下降。
+ * ⚠️ 阈值演进（三次调低 + 一次层级修正，都是教训）：
+ * - 0.28/0.34：用户放大到 0.3（节点已 70px 宽）仍看不到内容——迟滞区间卡住；
+ * - 0.15/0.20：仍偏高；
+ * - 0.09/0.11 + 节点数门槛：又偏高（fit zoom 仅 0.063，略放大就到迟滞区）；
+ * - 0.08/0.10（当前）：只比 fit 略大就恢复，同时仍覆盖全图态。
+ *
+ * ⚠️ 层级修正（关键）：content-visibility 必须加在**整个节点**
+ * （.react-flow__node）上，加在 widget 内容上几乎无收益——实测同画布：
+ * 基线 62.4ms → 只隐 widget 内容 47.2ms（无改善）→ 隐整个节点 18.9ms。
+ * 瓶颈是 233 个节点的**外壳 DOM**（28,976 个元素）在每帧重绘，不是图片本身。
+ *
+ * 单靠 zoom 有结构性矛盾：397 的 fit zoom 就是 0.063，阈值若要低于 fit
+ * 就会让 LOD 在 fit 时失效（优化白做）。因此叠加节点数门槛：
+ * 小/中图（< CANVAS_LOD_MIN_NODES）**永不触发 LOD**，用户任何时候都能看到图片。
  */
-export const CANVAS_LOD_ENTER_ZOOM = 0.15
-export const CANVAS_LOD_EXIT_ZOOM = 0.2
+export const CANVAS_LOD_ENTER_ZOOM = 0.08
+export const CANVAS_LOD_EXIT_ZOOM = 0.1
+
+/** 启用 LOD 所需的最小节点数（小图不隐藏内容，避免「放大了却不显示」） */
+export const CANVAS_LOD_MIN_NODES = 80
 
 /** 低缩放 LOD 状态机：迟滞区间内保持上一状态 */
 export function nextLowZoomState(zoom: number, wasLow: boolean): boolean {

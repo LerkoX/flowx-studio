@@ -25,6 +25,7 @@ import {
   RELAYOUT_REFIT_COALESCE_MS,
   PROGRAMMATIC_MOVE_GUARD_MS,
   RELAYOUT_REFIT_USER_GRACE_MS,
+  CANVAS_LOD_MIN_NODES,
   canvasFitPadding,
   nextLowZoomState,
   shouldRefitAfterRelayout,
@@ -428,6 +429,9 @@ function WorkflowCanvasInner({
   // data-zoom-low，widget 内容区 content-visibility:hidden 整块跳过渲染
   // （不卸载、状态保留、放大即恢复）。单例订阅 + rAF 节流：缩放动画每帧只写
   // 一次 DOM 属性，不触发任何 React 重渲染；迟滞区间防临界点抖动。
+  //
+  // 叠加节点数门槛（CANVAS_LOD_MIN_NODES）：小/中图永不触发 LOD——避免
+  // 「明明是能看清的小画布却被隐藏内容」。节点数读 nodesRef（图重建时同步更新）。
   useEffect(() => {
     const root = canvasRootRef.current
     if (!root) return
@@ -436,7 +440,8 @@ function WorkflowCanvasInner({
     const sync = () => {
       raf = 0
       const zoom = flowStore.getState().transform[2]
-      const next = nextLowZoomState(zoom, low)
+      const bigEnough = nodesRef.current.length >= CANVAS_LOD_MIN_NODES
+      const next = bigEnough && nextLowZoomState(zoom, low)
       if (next === low) return
       low = next
       if (low) {
@@ -446,6 +451,8 @@ function WorkflowCanvasInner({
       }
     }
     sync()
+    // 节点数变化（切工作流/图重建）也要重算：订阅 store 已覆盖 zoom/平移，
+    // 但节点数变而不动视口时需要 layoutEpoch 之类的信号——一次性 timer 兜底
     const unsub = flowStore.subscribe(() => {
       if (!raf) raf = requestAnimationFrame(sync)
     })

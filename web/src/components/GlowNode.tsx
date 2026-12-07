@@ -345,6 +345,9 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
       data-selected={selected ? 'true' : undefined}
       // 关联高亮压暗标记：同样只供断言（样式走 animate.opacity）
       data-flow-dimmed={flowDimmed ? 'true' : undefined}
+      // 节点状态：供低缩放 LOD 占位块上色（全图缩小时整个节点被
+      // content-visibility 跳过，只剩伪元素色块表达状态，见 index.css）
+      data-status={nodeStatus}
       style={leaving ? { pointerEvents: 'none' } : undefined}
       initial={{ scale: 0.85, opacity: 0, y: 10 }}
       animate={leaving ? { scale: 0.6, opacity: 0, y: 8 } : { scale: 1, opacity: flowDimmed ? 0.3 : pendingDuringRun ? 0.55 : 1, y: 0 }}

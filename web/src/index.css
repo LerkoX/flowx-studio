@@ -307,12 +307,41 @@
   }
 }
 
-/* 低缩放 LOD（perf：大图全图取景的媒体光栅化治理，2026-12-07）：
-   zoom 低于阈值时画布根带 data-zoom-low，widget 内容整棵子树跳过渲染——
-   全图取景时节点内容物理上不足 70px 宽（不可读），渲染数百张图纯属浪费。
-   contain-intrinsic-size 的 auto 记住最近渲染尺寸 → 节点高度不塌、不触发实测重排；
-   content-visibility:hidden 不卸载 DOM（widget 状态/滚动位置保留），放大即恢复。 */
-[data-zoom-low='1'] .node-widget-content {
+/* 低缩放 LOD（perf：大图全图取景的渲染治理，2026-12-07）：
+   zoom 低于阈值时画布根带 data-zoom-low，**整个节点**跳过渲染。
+   实测同画布（233 节点 / 28,976 DOM）：基线 62.4ms/帧，只隐 widget 内容
+   47.2ms（几乎无收益），隐整个节点 18.9ms——瓶颈是节点外壳 DOM 在每帧重绘。
+   contain-intrinsic-size 的 auto 记住最近渲染尺寸 → 节点不塌、不触发实测重排；
+   content-visibility:hidden 不卸载 DOM（widget 状态/滚动位置保留），放大即恢复。
+   占位块用伪元素画（低成本），保证缩小时仍能看出节点的位置与状态色调，
+   不是一片空白。 */
+[data-zoom-low='1'] .react-flow__node {
   content-visibility: hidden;
-  contain-intrinsic-size: auto 300px;
+  contain-intrinsic-size: auto 244px auto 286px;
+}
+
+[data-zoom-low='1'] .react-flow__node::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 20px;
+  box-sizing: border-box;
+  background: rgba(99, 102, 241, 0.22);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+}
+
+/* 占位块保留状态色调（与节点状态环同源变量） */
+[data-zoom-low='1'] .react-flow__node[data-status='running']::after {
+  background: rgba(34, 211, 238, 0.28);
+  border-color: rgba(34, 211, 238, 0.6);
+}
+
+[data-zoom-low='1'] .react-flow__node[data-status='failed']::after {
+  background: rgba(251, 113, 133, 0.28);
+  border-color: rgba(251, 113, 133, 0.6);
+}
+
+[data-zoom-low='1'] .react-flow__node[data-status='success']::after {
+  background: rgba(52, 211, 153, 0.22);
+  border-color: rgba(52, 211, 153, 0.45);
 }
