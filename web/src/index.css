@@ -49,11 +49,16 @@
      每帧重新采样失败时会整块回退成白色，表现为「画布全白闪动」。 */
   --node-surface: rgba(44, 49, 74, 0.96);
 
-  /* 连线（SVG 内联色经 CSS 变量随主题翻转） */
-  --edge-idle: rgba(255, 255, 255, 0.32);
-  --edge-idle-arrow: rgba(255, 255, 255, 0.55);
-  --edge-traversed: rgba(52, 211, 153, 0.72);
-  --edge-failed: rgba(251, 113, 133, 0.88);
+  /* 连线（SVG 内联色经 CSS 变量随主题翻转）
+     状态四色（用户要求「不同状态颜色区分开」）：
+       idle      冷灰蓝 —— 未执行，退到背景但不至于看不见
+       traversed 翠绿   —— 两端都已成功（数据已流过）
+       failed    玫红   —— 目标节点失败
+       animated  青→紫渐变 + 流动虚线（见 GradientEdge）—— 正在跑 */
+  --edge-idle: rgba(148, 163, 184, 0.55);
+  --edge-idle-arrow: rgba(148, 163, 184, 0.75);
+  --edge-traversed: rgba(16, 185, 129, 0.92);
+  --edge-failed: rgba(244, 63, 94, 0.95);
 
   /* 琥珀/青色语义文字（浅底需加深保证对比度） */
   --warn-text: #fcd34d;
@@ -111,11 +116,11 @@
   /* 浅色主题下「深色 8% 叠浅色画布」的等效实色（同样不含 backdrop-filter） */
   --node-surface: rgba(229, 232, 235, 0.96);
 
-  /* 连线：浅底加深（emerald-600 / rose-600） */
-  --edge-idle: rgba(15, 23, 42, 0.3);
-  --edge-idle-arrow: rgba(15, 23, 42, 0.5);
-  --edge-traversed: rgba(5, 150, 105, 0.75);
-  --edge-failed: rgba(225, 29, 72, 0.85);
+  /* 连线：浅底加深（slate-500 / emerald-600 / rose-600） */
+  --edge-idle: rgba(100, 116, 139, 0.6);
+  --edge-idle-arrow: rgba(71, 85, 105, 0.8);
+  --edge-traversed: rgba(5, 150, 105, 0.9);
+  --edge-failed: rgba(225, 29, 72, 0.92);
 
   /* 琥珀/青色语义文字：amber-700 / cyan-700 */
   --warn-text: #b45309;

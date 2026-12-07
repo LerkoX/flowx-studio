@@ -41,7 +41,7 @@ describe('GradientEdge flowDimmed', () => {
     const { container, root } = await renderEdge({ flowDimmed: true })
     const path = mainPath(container)
     expect(path).toBeTruthy()
-    expect(path.style.opacity).toBe('0.15')
+    expect(path.style.opacity).toBe('0.12')
     expect(path.getAttribute('data-flow-dimmed')).toBe('true')
     await act(async () => root.unmount())
     container.remove()
@@ -50,7 +50,7 @@ describe('GradientEdge flowDimmed', () => {
   it('flowDimmed + animated（运行中但不在选中链路上）：仍压暗', async () => {
     const { container, root } = await renderEdge({ flowDimmed: true, animated: true })
     const path = mainPath(container)
-    expect(path.style.opacity).toBe('0.15')
+    expect(path.style.opacity).toBe('0.12')
     await act(async () => root.unmount())
     container.remove()
   })
@@ -58,7 +58,7 @@ describe('GradientEdge flowDimmed', () => {
   it('未压暗的常态边：默认透明度、无断言标记', async () => {
     const { container, root } = await renderEdge({})
     const path = mainPath(container)
-    expect(path.style.opacity).toBe('0.55')
+    expect(path.style.opacity).toBe('0.85')
     expect(path.getAttribute('data-flow-dimmed')).toBeNull()
     await act(async () => root.unmount())
     container.remove()
@@ -81,18 +81,18 @@ describe('GradientEdge flowDimmed', () => {
     expect(path.style.strokeDasharray).toBe('10 6')
     expect(path.style.animation).toContain('edgeFlow')
     // 高亮常态边：idle 档线宽，透明度提亮
-    expect(mainPath(container).getAttribute('stroke-width')).toBe('18')
+    expect(mainPath(container).getAttribute('stroke-width')).toBe('26')
     expect(path.style.opacity).toBe('0.95')
     await act(async () => root.unmount())
     container.remove()
   })
 
-  it('线宽档位：idle=18 / traversed=20 / failed=22 / animated=23', async () => {
+  it('线宽档位：idle=26 / traversed=31 / failed=34 / animated=37', async () => {
     const cases = [
-      [{}, '18'],
-      [{ traversed: true }, '20'],
-      [{ status: 'failed' }, '22'],
-      [{ animated: true }, '23'],
+      [{}, '26'],
+      [{ traversed: true }, '31'],
+      [{ status: 'failed' }, '34'],
+      [{ animated: true }, '37'],
     ]
     for (const [data, width] of cases) {
       const { container, root } = await renderEdge(data)
