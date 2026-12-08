@@ -129,7 +129,11 @@ describe('GlowNode 选中态视觉', () => {
     )
     const style = cardEl?.getAttribute('style') || ''
     expect(style, '卡片应当渲染为带阴影的节点主体').toContain('box-shadow')
-    expect(style, '选中的失败节点仍要保留失败红光').toContain('rgba(251,113,133')
+    // 状态色取当前主题的 --status-* 同源色板（深色 #fb7185 / 浅色 #e11d48），
+    // 断言「状态光晕与内描边都在」而不钉死某个色值：断言的是「选中不吃掉
+    // 状态信号」这条行为，色值随主题/色板演化不应让测试失效
+    expect(style, '选中的失败节点仍要保留失败光晕').toContain('16px -1px')
+    expect(style, '选中的失败节点保内描边（视觉 4px）').toContain('inset 0 0 0 2px')
     expect(style, '选中环同时存在').toContain('var(--brand-primary)')
   })
 })

@@ -1,8 +1,9 @@
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { AlertTriangle, ChevronDown, Crosshair, Pencil, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useExecutionStore, selectActiveRun } from '@/stores/executionStore'
+import { useWorkflowStore } from '@/stores/workflowStore'
 import { selectExecutionAndSync } from './executionSelection'
 import { requestCanvasFocus } from './canvasFocus'
 import i18n from '@/i18n'
@@ -81,6 +82,30 @@ export default function ExecutionContextBar({
     setLogFilter({ nodeFilter: failed.nodeId })
   }
 
+  // 执行态汇总：运行中/失败节点计数与逐个定位。数据取画布 nodeStatuses
+  // 而不是 executionNodes——后者是 DB 节点记录，运行中只在选中执行时整体重载，
+  // 不随 node_start/node_complete 逐条刷新；nodeStatuses 由 SSE 实时更新且
+  // 回放态同样被播种，两种状态口径一致。
+  // 用途：40+ 节点的大图里失败/运行中的节点很难找到，点计数徽章可逐个跳过去。
+  const nodeStatuses = useWorkflowStore((s) => s.nodeStatuses)
+  const { runningNodes, failedNodes } = useMemo(() => {
+    const running: string[] = []
+    const failedList: string[] = []
+    for (const [id, st] of Object.entries(nodeStatuses)) {
+      if (st === 'running') running.push(id)
+      else if (st === 'failed') failedList.push(id)
+    }
+    return { runningNodes: running, failedNodes: failedList }
+  }, [nodeStatuses])
+  // 逐个定位游标：同一徽章反复点击按顺序轮转（列表顺序变化时取模兜底）
+  const locateCursor = useRef(0)
+  const locateCycle = (ids: string[]) => {
+    if (ids.length === 0) return
+    const nodeId = ids[locateCursor.current % ids.length]
+    locateCursor.current += 1
+    requestCanvasFocus(nodeId)
+  }
+
   // 本端仍有运行中的执行、但当前已退出回放态（未选中）：常驻「执行中 #id」胶囊，
   // 一点回到该执行——否则退出回放态后界面上没有任何运行中的标识，也找不到入口
   // 停下还在烧卡的任务（ux A-2）。
@@ -145,6 +170,39 @@ export default function ExecutionContextBar({
             className={`ml-auto text-white/40 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`}
           />
         </button>
+
+        {/* 执行态计数（运行中 N / 失败 M）：大图里点一下逐个跳到对应节点。
+            放在主按钮外（button 不能嵌套 button），与退出按钮同层。 */}
+        {(runningNodes.length > 0 || failedNodes.length > 0) && (
+          <div className="flex items-center gap-1 flex-shrink-0">
+            {runningNodes.length > 0 && (
+              <button
+                data-testid="execution-running-count"
+                onClick={() => locateCycle(runningNodes)}
+                className="flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded border
+                           border-cyan-400/30 bg-cyan-400/10 text-[var(--status-running)]
+                           hover:bg-cyan-400/20 transition-colors"
+                title={t('canvas.locateRunningNode')}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse" />
+                {t('canvas.runningSummary', { count: runningNodes.length })}
+              </button>
+            )}
+            {failedNodes.length > 0 && (
+              <button
+                data-testid="execution-failed-count"
+                onClick={() => locateCycle(failedNodes)}
+                className="flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded border
+                           border-rose-400/30 bg-rose-400/10 text-[var(--status-error)]
+                           hover:bg-rose-400/20 transition-colors"
+                title={t('canvas.locateFailedNode')}
+              >
+                <AlertTriangle size={10} aria-hidden />
+                {t('canvas.failedSummary', { count: failedNodes.length })}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* 退出回放态，返回编辑态 */}
         {selectedExecutionId && (

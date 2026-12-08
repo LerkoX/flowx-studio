@@ -342,3 +342,31 @@
   background: color-mix(in srgb, var(--node-accent, #6366f1) 24%, transparent);
   border-color: color-mix(in srgb, var(--node-accent, #6366f1) 70%, transparent);
 }
+
+/* LOD 占位块的状态着色（用户 2026-12-07 反馈：缩小后运行/失败节点只剩
+   边缘一点点颜色，看不到）。规则特异性高于上面的通用占位块（多一个 st-* 
+   class），直接覆盖 accentColor 配色：失败最醒目（实色块 + 3px 红边），
+   运行中次之（青色块），成功略作提示（淡绿），idle 保持原 accent 不动。
+   class 由 WorkflowCanvas 的 nodeStatusClass() 写在 Node.className 上——
+   content-visibility 会跳过子树，data-status 在子元素里读不到。 */
+[data-zoom-low='1'] .react-flow__node.st-failed {
+  border-width: 3px;
+  border-color: var(--status-error);
+  background: color-mix(in srgb, var(--status-error) 58%, transparent);
+}
+
+[data-zoom-low='1'] .react-flow__node.st-running {
+  border-width: 3px;
+  border-color: var(--status-running);
+  background: color-mix(in srgb, var(--status-running) 46%, transparent);
+}
+
+[data-zoom-low='1'] .react-flow__node.st-success {
+  border-color: color-mix(in srgb, var(--status-success) 85%, transparent);
+  background: color-mix(in srgb, var(--status-success) 28%, transparent);
+}
+
+[data-zoom-low='1'] .react-flow__node.st-skipped {
+  border-color: color-mix(in srgb, var(--status-idle) 60%, transparent);
+  background: color-mix(in srgb, var(--status-idle) 16%, transparent);
+}

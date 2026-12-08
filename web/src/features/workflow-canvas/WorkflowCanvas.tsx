@@ -42,6 +42,7 @@ import { syncCanvasStatusesFromExecutionNodes, selectExecutionAndSync } from './
 import { onCanvasFocus } from './canvasFocus'
 import { useIsMobile } from '@/hooks/useMediaQuery'
 import { parseWorkflowGraph, parseParamSources, type ParsedGroup } from '@/utils/mermaidParser'
+import { nodeStatusClass } from '@/utils/nodeStatusClass'
 import yaml from 'js-yaml'
 import GroupFrames from './GroupFrames'
 import { updateWorkflow, getWorkflow, getWorkflowExecutors, getExecutions, getExecution, getExecutionMedia, continueExecution } from '@/services/workflowService'
@@ -1063,6 +1064,8 @@ function WorkflowCanvasInner({
             id: n.id,
             type: n.id === '__start__' || n.id === '__end__' ? 'terminalNode' : 'glowNode',
             position: { x: 0, y: 0 },
+            // 状态 class 供 LOD 占位块上色（低缩放时整节点不参与绘制）
+            className: nodeStatusClass(curStatuses[n.id] || 'idle'),
             data: {
               id: n.id,
               name: nodeNames[n.id] || n.label,
@@ -1440,6 +1443,7 @@ function WorkflowCanvasInner({
           changed = true
           return {
             ...node,
+            className: nodeStatusClass(status),
             data: { ...node.data, status },
           }
         }

@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import { useShallow } from 'zustand/react/shallow'
 import { motion } from 'framer-motion'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
-import { AlertTriangle, ChevronDown, ChevronUp } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronUp, Loader2, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useIsMobile } from '@/hooks/useMediaQuery'
 import { useExecutionStore } from '@/stores/executionStore'
@@ -160,6 +160,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
   const outputIncomplete = nodeData.outputIncomplete
   // 失败原因：只在失败节点上展示（成功/跳过节点的记录里也可能带历史错误文本）
   const errorMessage = status === 'failed' ? nodeData.errorMessage?.trim() || undefined : undefined
+
   // 预览模式：内嵌 UI 不可交互，且不下发 onParamsChange（组件按契约进入只读）
   const interactive = nodeData.interactive !== false
   const uiWidth = nodeData.ui?.width || 260
@@ -243,6 +244,13 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
     },
     [preview],
   )
+  // 运行中进度（0~1，来自节点 preview 上报的 job 步进）：只在有真实数值时展示，
+  // 没有预览上报的节点（未配 preview_every）不显示进度条，避免假的 0%
+  const rawProgress = preview?.progress
+  const runProgress =
+    status === 'running' && typeof rawProgress === 'number' && Number.isFinite(rawProgress)
+      ? Math.min(1, Math.max(0, rawProgress))
+      : null
   const thumbMedia = useMemo(() => {
     if (!media) return media
     let changed = false
@@ -398,6 +406,31 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
           卡顿的主要来源之一；现改为实线描边 + 单层小半径阴影（见下方节点主体
           border/boxShadow），缩放期间纯 GPU 合成、零重绘。 */}
 
+      {/* 状态角标：运行中旋转圈 / 失败脉冲叉。绝对定位在卡片右上角外沿，
+          缩放时随节点一起缩小但形状+色彩仍是全图里最跳的点（配合 LOD 块上色
+          与卡片 tint，三档缩放都能一眼定位异常节点）。成功态不加角标——
+          全图铺满绿点反而淹没真正需要注意的运行/失败节点。 */}
+      {(status === 'running' || status === 'failed') && (
+        <div
+          data-testid="glow-node-status-badge"
+          title={status === 'failed' ? t('canvas.badgeFailed') : t('canvas.badgeRunning')}
+          className={`absolute -top-2.5 -right-2.5 z-20 flex items-center justify-center rounded-full
+                      ${isMobile ? 'w-5 h-5' : 'w-6 h-6'}
+                      ${status === 'failed' ? 'animate-pulse' : ''}`}
+          style={{
+            background: config.color,
+            color: '#fff',
+            boxShadow: `0 0 0 2px var(--node-surface), 0 0 12px -2px ${config.color}`,
+          }}
+        >
+          {status === 'failed' ? (
+            <X size={isMobile ? 13 : 15} strokeWidth={3} aria-hidden />
+          ) : (
+            <Loader2 size={isMobile ? 12 : 14} strokeWidth={3} className="animate-spin" aria-hidden />
+          )}
+        </div>
+      )}
+
       {/* 节点主体。
           ⚠ 这里不能用 backdrop-blur：卡片底下就是正在发光的运行态图层，
           backdrop-filter 需要每帧重新采样这块动画背景，Chromium 采样失败时会整块
@@ -428,20 +461,47 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
           // 阴影分层合成：状态光晕（运行/失败）与选中环叠加共存——
           // 旧实现选中时直接换掉整串阴影，导致选中一个失败/运行中的节点后
           // 状态信号被吃掉（两套主题下选中环也依赖主题变量而非状态色）
+          // 状态底色（tint）：运行/失败时整张卡片带一层状态色渐变——远看即
+          // 可分辨，比只有 2px 描边醒目得多。纯静态 background-image，不参与
+          // 每帧重绘（保留原先「不用大半径光晕」的 perf 结论）。
+          ...(status === 'running'
+            ? { backgroundImage: `linear-gradient(180deg, ${config.color}26, ${config.color}0a)` }
+            : status === 'failed'
+              ? { backgroundImage: `linear-gradient(180deg, ${config.color}2e, ${config.color}0d)` }
+              : {}),
+          // 阴影分层合成：状态光晕（运行/失败）与选中环叠加共存——
+          // 旧实现选中时直接换掉整串阴影，导致选中一个失败/运行中的节点后
+          // 状态信号被吃掉（两套主题下选中环也依赖主题变量而非状态色）
           boxShadow: [
             'inset 0 1px 0 rgb(var(--color-ink) / 0.05)',
+            // 内描边加粗到视觉 4px（border 2px + inset 2px）：不动 border-width
+            // 就没有布局尺寸变化，不会触发画布实测重排
+            status === 'running' || status === 'failed' ? `inset 0 0 0 2px ${config.color}` : '',
             selected ? '0 0 0 1px var(--brand-primary), 0 0 18px -2px var(--brand-secondary)' : '',
             status === 'running'
               ? // 运行中：单层小半径阴影（perf：替代原 44/92/144px 三层大模糊光晕）
-                '0 0 12px rgba(34,211,238,0.55)'
+                `0 0 16px -1px ${config.color}b3`
               : status === 'failed'
-                ? '0 0 12px rgba(251,113,133,0.55)'
+                ? `0 0 16px -1px ${config.color}b3`
                 : '',
           ]
             .filter(Boolean)
             .join(', '),
         }}
       >
+        {/* 运行进度条：卡片顶部 3px，宽度随 job 步进推进（transition 走合成层） */}
+        {runProgress !== null && (
+          <div
+            data-testid="glow-node-progress"
+            className="absolute top-0 left-0 right-0 h-[3px] overflow-hidden rounded-t-[20px] pointer-events-none z-10"
+          >
+            <div
+              className="h-full transition-[width] duration-500 ease-out"
+              style={{ width: `${runProgress * 100}%`, background: config.color }}
+            />
+          </div>
+        )}
+
         {/* 顶部彩色条 */}
         <div
           className="absolute top-0 left-4 right-4 h-[2px] rounded-b-sm"
@@ -514,6 +574,7 @@ const GlowNode = memo(({ data, selected }: NodeProps) => {
                   <AlertTriangle size={isMobile ? 9 : 10} className="inline-block mr-1 -mt-0.5" aria-hidden />
                 )}
                 {status}
+                {runProgress !== null && ` ${Math.round(runProgress * 100)}%`}
               </span>
               {/* 执行器徽章：节点最终跑在哪（docker/local），悬停看镜像/地址/来源 */}
               {executor && (
