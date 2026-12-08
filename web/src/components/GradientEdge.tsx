@@ -45,12 +45,14 @@ function routePath(points: RoutePoint[]): [string, number, number] {
 }
 
 /**
- * 流水线连线：
+ * 流水线连线（按执行状态分色，用户 2026-12-07 要求「连线按状态区分颜色」）：
  * - 目标端箭头指示 source → target 方向
- * - 源节点运行中：渐变高亮 + 加速流动 + 霓虹呼吸光晕
- * - 目标节点失败：红色实线
- * - 两端节点均已运行成功：绿色实线、无流动效果（表示流已走过）
- * - 未执行：灰色实线，退到背景层
+ * - 正在走（目标节点 running）：青→紫渐变 + 流动虚线，最粗最亮
+ * - 已走过（两端 success）：绿色实线
+ * - 即将走（源 success、目标未轮到）：琥珀色静态虚线——执行前沿，
+ *   此前与「完全未涉及」的边同为灰色，看不出流程推进到哪
+ * - 失败（目标 failed）：红色实线（上游成功的边不染红，避免误导）
+ * - 未涉及：灰色实线，最细最淡，退到背景层
  * - 携带条件标签时（loop 回环等）在线条中点渲染琥珀色胶囊
  */
 const GradientEdge = memo(({
@@ -83,6 +85,8 @@ const GradientEdge = memo(({
   const isAnimated = edgeData.animated === true
   const isFailed = edgeData.status === 'failed'
   const isTraversed = edgeData.traversed === true
+  // 就绪态（源 success、目标未轮到）：只在没有更高优先级状态时生效
+  const isReady = edgeData.ready === true && !isAnimated && !isFailed && !isTraversed
   // 关联高亮压暗：有选中节点时，不在其上下游路径上的连线退到背景
   const isDimmed = edgeData.flowDimmed === true
   // 关联高亮：处于选中节点的上下游路径上的连线（不压暗）
@@ -96,20 +100,25 @@ const GradientEdge = memo(({
   const idleColor = 'var(--edge-idle)'
   const traversedColor = 'var(--edge-traversed)'
   const failedColor = 'var(--edge-failed)'
+  const readyColor = 'var(--edge-ready)'
   const stroke = isFailed
     ? failedColor
     : isAnimated
       ? `url(#gradient-${id})`
       : isTraversed
         ? traversedColor
-        : idleColor
+        : isReady
+          ? readyColor
+          : idleColor
   const arrowFill = isFailed
     ? 'var(--edge-failed)'
     : isAnimated
       ? '#a855f7'
       : isTraversed
         ? 'var(--edge-traversed)'
-        : 'var(--edge-idle-arrow)'
+        : isReady
+          ? 'var(--edge-ready)'
+          : 'var(--edge-idle-arrow)'
 
   // 连线加粗。
   // ⚠️ 必须走 **inline style**：React Flow 自带的
@@ -118,15 +127,18 @@ const GradientEdge = memo(({
   // 早前把 strokeWidth 写成 prop 渲染成属性，实测 computed style 恒为 1px——
   // 无论参数调到 18/26/130/155，用户看到的都是 1px 细线（反复「线还是细」的真因）。
   //
-  // 数值：以 1px 基线看，8~12px 已是显著加粗又不至于盖住节点：
-  //   idle 8 / traversed 10 / failed 11 / animated 12
+  // 数值：以 1px 基线看，7~12px 已是显著加粗又不至于盖住节点：
+  //   idle 7 / ready 9 / traversed 10 / failed 11 / animated 12
+  // idle 比其余档更细，配合更淡的不透明度把「没轮到」压到背景层
   const strokeWidth = isFailed
     ? 11
     : isAnimated
       ? 12
       : isTraversed
         ? 10
-        : 8
+        : isReady
+          ? 9
+          : 7
   // 流动方向指示：仅运行中的边、或与选中节点直接相连的一跳边，
   // 虚线沿 source→target 方向滚动（edgeFlow 关键帧驱动 dash offset）
   const isFlowing = isAnimated || isFlowingHighlight
@@ -142,7 +154,11 @@ const GradientEdge = memo(({
           ? 0.95
           : isTraversed
             ? 0.9
-            : 0.85
+            : isReady
+              ? 0.85
+              // 未涉及：更淡（0.55 的颜色 alpha × 0.72 ≈ 0.40），把视觉重心
+              // 让给运行/就绪/已走过的边
+              : 0.72
 
   return (
     <>
@@ -197,7 +213,9 @@ const GradientEdge = memo(({
           // 1px（被 CSS 覆盖时）看起来是清晰虚线；线宽恢复 8~12px 后，6px 的
           // 间隔在粗线上几乎看不见，流动动画就「消失」了（用户实测反馈）。
           // 取 30/20（周期 50）+ 关键帧 dashoffset -50，对 8~12px 线宽都明显。
-          strokeDasharray: isFlowing ? '30 20' : 'none',
+          // 就绪态用静态虚线 12/8 表示「下一个要跑」（不做 dashoffset 动画：
+          // 上百条边的每帧重绘正是 perf 事故来源，静态虚线零额外成本）。
+          strokeDasharray: isFlowing ? '30 20' : isReady ? '12 8' : 'none',
           animation: isFlowing ? 'edgeFlow 0.7s linear infinite' : 'none',
         }}
       />

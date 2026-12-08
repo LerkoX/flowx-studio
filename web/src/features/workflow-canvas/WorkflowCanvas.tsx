@@ -113,6 +113,18 @@ function isEdgeTraversed(
   return completedAt[source] !== undefined && completedAt[target] !== undefined
 }
 
+// 判断边是否「即将被走」（就绪态）：源节点已完成、目标节点还没轮到。
+// 这类边此前和「完全未涉及」的边一样是 idle 灰，执行时看不出流程前沿在哪；
+// 现在单独给琥珀色静态虚线（用户 2026-12-07 要求按状态区分连线颜色）。
+// 目标已是 success/running/failed/skipped 都不算就绪：分别由 traversed /
+// animated / failed / skipped 档表达，避免一档颜色覆盖两种语义。
+export function isEdgeReady(source: string, target: string, statuses: Record<string, string>): boolean {
+  if (statuses[source] !== 'success') return false
+  const targetStatus = statuses[target]
+  if (targetStatus === undefined || targetStatus === '') return true
+  return targetStatus === 'idle' || targetStatus === 'pending'
+}
+
 // ── YAML → 画布视图（一次解析，多处复用）──────────────────────────────────────
 // 此前同一份 YAML 会被 parseNodeRefs / parseNodeNames / parseNodeParams /
 // parseParamSources（内部又调 parseNodeNames）+ parseWorkflowGraph 各自 yaml.load 一遍，
@@ -1114,6 +1126,7 @@ function WorkflowCanvasInner({
               curPrevCompletedAt,
             ),
             traversed: isEdgeTraversed(e.source, e.target, curStatuses, curCompletedAt),
+            ready: isEdgeReady(e.source, e.target, curStatuses),
             label: e.label,
           },
         }))
@@ -1457,6 +1470,7 @@ function WorkflowCanvasInner({
       const next = eds.map((edge) => {
         const animated = isEdgeActive(edge, nodeStatuses, nodeCompletedAt, nodePrevCompletedAt)
         const traversed = isEdgeTraversed(edge.source, edge.target, nodeStatuses, nodeCompletedAt)
+        const ready = isEdgeReady(edge.source, edge.target, nodeStatuses)
         const status = nodeStatuses[edge.target] === 'failed' ? 'failed' : 'normal'
         // 复杂图中若绕行后仍有轻微交叉，执行中的路径优先保持在节点上方
         const zIndex = animated ? 10 : 0
@@ -1465,6 +1479,7 @@ function WorkflowCanvasInner({
         if (
           edge.data?.animated === animated &&
           edge.data?.traversed === traversed &&
+          edge.data?.ready === ready &&
           edge.data?.status === status &&
           (edge.zIndex ?? 0) === zIndex
         ) {
@@ -1474,7 +1489,7 @@ function WorkflowCanvasInner({
         return {
           ...edge,
           zIndex,
-          data: { ...edge.data, animated, traversed, status },
+          data: { ...edge.data, animated, traversed, ready, status },
         }
       })
       return changed ? next : eds

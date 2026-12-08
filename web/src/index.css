@@ -50,13 +50,15 @@
   --node-surface: rgba(44, 49, 74, 0.96);
 
   /* 连线（SVG 内联色经 CSS 变量随主题翻转）
-     状态四色（用户要求「不同状态颜色区分开」）：
-       idle      冷灰蓝 —— 未执行，退到背景但不至于看不见
+     状态五色（用户要求「连线按状态区分颜色」，2026-12-07 加 ready 档）：
+       idle      冷灰蓝 —— 未涉及，最细最淡退到背景
+       ready     琥珀   —— 源已成功、目标还没轮到（执行前沿，静态虚线）
        traversed 翠绿   —— 两端都已成功（数据已流过）
-       failed    玫红   —— 目标节点失败
+       failed    玫红   —— 目标节点失败（上游成功的边不染红）
        animated  青→紫渐变 + 流动虚线（见 GradientEdge）—— 正在跑 */
   --edge-idle: rgba(148, 163, 184, 0.55);
   --edge-idle-arrow: rgba(148, 163, 184, 0.75);
+  --edge-ready: rgba(251, 191, 36, 0.85);
   --edge-traversed: rgba(16, 185, 129, 0.92);
   --edge-failed: rgba(244, 63, 94, 0.95);
 
@@ -116,9 +118,10 @@
   /* 浅色主题下「深色 8% 叠浅色画布」的等效实色（同样不含 backdrop-filter） */
   --node-surface: rgba(229, 232, 235, 0.96);
 
-  /* 连线：浅底加深（slate-500 / emerald-600 / rose-600） */
+  /* 连线：浅底加深（slate-500 / amber-600 / emerald-600 / rose-600） */
   --edge-idle: rgba(100, 116, 139, 0.6);
   --edge-idle-arrow: rgba(71, 85, 105, 0.8);
+  --edge-ready: rgba(217, 119, 6, 0.85);
   --edge-traversed: rgba(5, 150, 105, 0.9);
   --edge-failed: rgba(225, 29, 72, 0.92);
 

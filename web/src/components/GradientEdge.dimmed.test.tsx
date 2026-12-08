@@ -58,7 +58,8 @@ describe('GradientEdge flowDimmed', () => {
   it('未压暗的常态边：默认透明度、无断言标记', async () => {
     const { container, root } = await renderEdge({})
     const path = mainPath(container)
-    expect(path.getAttribute('stroke-opacity')).toBe('0.85')
+    // 未涉及（idle）压到 0.72：视觉重心让给运行/就绪/已走过的边
+    expect(path.getAttribute('stroke-opacity')).toBe('0.72')
     expect(path.getAttribute('data-flow-dimmed')).toBeNull()
     await act(async () => root.unmount())
     container.remove()
@@ -83,7 +84,7 @@ describe('GradientEdge flowDimmed', () => {
     expect(path.style.animation).toBe('none')
     // 高亮：不被压暗，不透明度提亮到 0.95
     expect(path.getAttribute('stroke-opacity')).toBe('0.95')
-    expect(path.style.strokeWidth).toBe('8px')
+    expect(path.style.strokeWidth).toBe('7px')
     await act(async () => root.unmount())
     container.remove()
   })
@@ -99,9 +100,10 @@ describe('GradientEdge flowDimmed', () => {
     container.remove()
   })
 
-  it('线宽档位（走 inline style，CSS 不会覆盖）：idle=8 / traversed=10 / failed=11 / animated=12', async () => {
+  it('线宽档位（走 inline style，CSS 不会覆盖）：idle=7 / ready=9 / traversed=10 / failed=11 / animated=12', async () => {
     const cases = [
-      [{}, '8px'],
+      [{}, '7px'],
+      [{ ready: true }, '9px'],
       [{ traversed: true }, '10px'],
       [{ status: 'failed' }, '11px'],
       [{ animated: true }, '12px'],
@@ -112,5 +114,42 @@ describe('GradientEdge flowDimmed', () => {
       await act(async () => root.unmount())
       container.remove()
     }
+  })
+})
+
+describe('GradientEdge 执行前沿（ready：源成功、目标未轮到）', () => {
+  it('ready：琥珀色静态虚线（不流动，避免上百条边每帧重绘）', async () => {
+    const { container, root } = await renderEdge({ ready: true })
+    const path = mainPath(container)
+    expect(path.getAttribute('stroke')).toBe('var(--edge-ready)')
+    // 静态虚线：形状区分「下一个要跑」，但不参与 edgeFlow 动画
+    expect(path.style.strokeDasharray).toBe('12 8')
+    expect(path.style.animation).toBe('none')
+    expect(path.getAttribute('stroke-opacity')).toBe('0.85')
+    await act(async () => root.unmount())
+    container.remove()
+  })
+
+  it('ready 被更高优先级状态覆盖（traversed / failed / animated）', async () => {
+    const cases = [
+      [{ ready: true, traversed: true }, 'var(--edge-traversed)'],
+      [{ ready: true, status: 'failed' }, 'var(--edge-failed)'],
+      [{ ready: true, animated: true }, 'url(#gradient-e-test)'],
+    ]
+    for (const [data, stroke] of cases) {
+      const { container, root } = await renderEdge(data)
+      expect(mainPath(container).getAttribute('stroke'), JSON.stringify(data)).toBe(stroke)
+      await act(async () => root.unmount())
+      container.remove()
+    }
+  })
+
+  it('非 ready 的常态边仍是灰色实线（与就绪态形状/颜色都可区分）', async () => {
+    const { container, root } = await renderEdge({})
+    const path = mainPath(container)
+    expect(path.getAttribute('stroke')).toBe('var(--edge-idle)')
+    expect(path.style.strokeDasharray).toBe('none')
+    await act(async () => root.unmount())
+    container.remove()
   })
 })
