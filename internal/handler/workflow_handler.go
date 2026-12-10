@@ -58,6 +58,8 @@ func (h *WorkflowHandler) RegisterRoutes(r *gin.RouterGroup) {
 		executions.GET("/:id/yaml", h.GetExecutionYAML)
 		executions.POST("/:id/continue", h.ContinueExecution)
 		executions.POST("/:id/reset-from-node", h.ResetExecutionFromNode)
+		executions.GET("/:id/nodes/:nodeId/confirm", h.GetConfirmNode)
+		executions.POST("/:id/nodes/:nodeId/confirm", h.SubmitConfirmNode)
 		executions.POST("/:id/pause", h.PauseExecution)
 		executions.POST("/:id/resume", h.ResumeExecution)
 		executions.POST("/:id/cancel", h.CancelExecution)
