@@ -95,19 +95,28 @@ func main() {
 	rootCmd.AddCommand(versionCmd)
 
 	// 客户端子命令（HTTP client，实现见 internal/cli）
-	rootCmd.AddCommand(cli.NewWorkflowCmd())  // workflow list/create/update/delete/run
-	rootCmd.AddCommand(cli.NewNodeCmd())      // node list/create/delete/import/mock
-	rootCmd.AddCommand(cli.NewAuditCmd())     // audit list（审计日志查询）
-	rootCmd.AddCommand(cli.NewBackupCmd())    // backup create/list/download/restore
-	rootCmd.AddCommand(cli.NewExecutorCmd())  // executor list/create/update/delete/set-default
-	rootCmd.AddCommand(cli.NewExecutionCmd()) // execution list/get/nodes/logs/continue
+	rootCmd.AddCommand(cli.NewWorkflowCmd())   // workflow list/create/update/delete/run
+	rootCmd.AddCommand(cli.NewNodeCmd())       // node list/create/delete/import/mock
+	rootCmd.AddCommand(cli.NewAuditCmd())      // audit list（审计日志查询）
+	rootCmd.AddCommand(cli.NewBackupCmd())     // backup create/list/download/restore
+	rootCmd.AddCommand(cli.NewExecutorCmd())   // executor list/create/update/delete/set-default
+	rootCmd.AddCommand(cli.NewExecutionCmd())  // execution list/get/nodes/logs/continue
 	rootCmd.AddCommand(cli.NewCheckpointCmd()) // checkpoint list/delete（推理服务端存档）
-	rootCmd.AddCommand(cli.NewYAMLCmd())      // yaml graph/nodes/get/add-node/add-edge/remove-edge（本地结构化编辑）
+	rootCmd.AddCommand(cli.NewYAMLCmd())       // yaml graph/nodes/get/add-node/add-edge/remove-edge（本地结构化编辑）
 
 	if err := rootCmd.Execute(); err != nil {
 		var uerr *usageError
 		if errors.As(err, &uerr) {
 			os.Exit(2)
+		}
+		// watch 等长任务用专用退出码表达结论（0 成功/2 失败/3 超时/4 卡死），
+		// 且结论已打印在 stdout，这里不再重复打印 "Error: ..."
+		var ece *cli.ExitCodeError
+		if errors.As(err, &ece) {
+			if ece.Msg != "" {
+				fmt.Fprintf(os.Stderr, "%s\n", ece.Msg)
+			}
+			os.Exit(ece.Code)
 		}
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)

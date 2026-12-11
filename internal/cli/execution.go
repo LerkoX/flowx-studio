@@ -61,6 +61,7 @@ func NewExecutionCmd() *cobra.Command {
 		newExecutionYAMLCmd(),
 		newExecutionNodesCmd(),
 		newExecutionLogsCmd(),
+		newExecutionWatchCmd(),
 		newExecutionContinueCmd(),
 		newExecutionPauseCmd(),
 		newExecutionResumeCmd(),

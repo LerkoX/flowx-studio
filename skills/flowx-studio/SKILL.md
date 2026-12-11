@@ -47,6 +47,7 @@ description: 使用 FlowX Studio 编排与运行流水线。当用户要求创�
 | 导出执行的快照 YAML（独立图定义） | `flowx-studio execution yaml --id <E> > snap.yaml` |
 | 查询节点状态与返回数据 | `flowx-studio execution nodes --id <E> --json` |
 | 查询节点日志 | `flowx-studio execution logs --id <E> [--node <节点ID>] [--level error] --json` |
+| **实时监控执行（SSE，失败秒报）** | `flowx-studio execution watch --id <E> [--follow-logs] [--json] [--timeout 30m] [--stall-timeout 8m]` |
 | 续跑已结束的执行（可追加节点） | `flowx-studio execution continue --id <E> [--file wf.yaml] [--follow] [--no-run]` |
 | 从指定节点重置重跑（上游 SUCCESS 输出复用） | `flowx-studio execution continue --id <E> --from <节点ID> [--file 改配置] [--no-run 仅重置]` |
 | 结构化读/改 YAML（局部操作，避免全文进出上下文） | `flowx-studio yaml graph/nodes/get <file>`；`yaml add-node/add-edge/remove-edge <file>` |
@@ -116,6 +117,34 @@ description: 使用 FlowX Studio 编排与运行流水线。当用户要求创�
 - **`load-image` 节点参数名是 `image_path`**（不是 `image`），引用其输出是 `image`；`load-video`/`load-image` 读的是**节点执行机本地路径**，不是服务端路径。
 - **`save-video` 的 video 是参数不是图边**：在 yaml 里写 `config.params.video: "{{ 上游.video }}"`，不要试图在 Graph 里接线。
 - **服务端对象是内存态**（重启即 404）：跨重启续跑用 `--from` 重置 loader 类节点重建，或把已落盘产物 `POST /images` 重传成新对象再改引用；长期方案是推理侧 `OBJECT_DISK_CACHE=1` 磁盘缓存 + checkpoint 存档节点（`checkpoint-save`/`checkpoint-restore`）。
+
+## 监控纪律（2026-12-08 复盘后必读）
+
+**一律用 `execution watch` 盯长任务**，不要自己写 `sleep + nodes` 轮询：
+
+```bash
+flowx-studio execution watch --id 2237 --stall-timeout 8m --timeout 30m
+```
+
+退出码：`0` 成功 · `2` 失败（打印失败节点名+原因首行）· `3` 超时 · `4` 卡死 · `5` 结束但仍有 pending 节点。
+
+为什么必须用它（血泪复盘）：
+
+1. **引擎 fail-fast**：任一节点失败 → `workflow-finish` → 整轮结束，其余节点永远 `pending`。
+   轮询 `nodes` 看到 "pending" 会误判成"还在排队"，空等十几分钟。watch 直接收
+   `node_complete(status=failed, error=...)` 与 `execution.completed`，当帧报警。
+2. **失败的往往是你没盯的那个节点**：本次真凶是遗留的失败节点 `H3Pipe6`，
+   我盯的 `S06*` 一直 pending。watch 统计**全图**节点，不看"我关心的那几个"。
+3. **`status=success` ≠ 跑完了**：执行可能带着 N 个 `pending` 节点被判成功（fail-fast/本次续跑未包含）。
+   watch 会显式点名这些节点（退出码 5）。
+4. **MODEL 类对象 30 分钟孤儿到期**：`H3Pipe*/QwenPipe*` 等装配产物不落盘，
+   超时回收后 encode/sample 秒失败（错误文本会写"对象已过期淘汰…补救：continue --from <loader>"）。
+   → 装配与采样要在同一轮内完成；跨轮必须**重建整套装配**（loader 兄弟节点不会被 `--from` 级联重置，
+   保险做法是新建一套 `H3TrLoad7/TeLoad7/VaeLoad7/Pipe7` 全新建节点）。
+5. **`continue --file` 必须用现拉的最新快照**：拿旧 yaml 提交会因"缺少后来新增的 SUCCESS 节点"被拒
+   （`cannot remove node "X" (status: SUCCESS)`）。
+6. **失败后不要空转**：`execution list` 看执行级状态 + `~/.flowx-studio/server.log` 里
+   `workflow-finish` / `workflow-node-failed` 两行，能立刻区分"还在跑"和"已结束"。
 
 ## Workflow YAML 最小契约（无代码库时按此编写）
 

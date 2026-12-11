@@ -202,14 +202,66 @@ export default function WorkflowListPage() {
   //（否则分页会被清零、列表变短，滚动位置无处可恢复）
   const filtersKey = `${filters.search}|${filters.status}|${filters.execStatus}|${filters.node}`
   const firstLoadRef = useRef(true)
+
+  // 当前列表的 ref 镜像：SSE 事件回调里需要同步读（setState updater 必须纯函数，
+  // 不能在里边判存在性后再起副作用）
+  const workflowsRef = useRef(workflows)
+  useEffect(() => {
+    workflowsRef.current = workflows
+  }, [workflows])
+
+  // 静默对账：重拉已加载的全部页并按 id 合并替换（不闪 loading、不动滚动位置）。
+  // 覆盖两类盲区：① 离开列表期间（画布编辑 / CLI / 他端）的增删改——列表页卸载后
+  // SSE 事件无人接收，而返回时命中缓存会跳过首拉；② SSE 断线期间漏发的事件。
+  const revalidate = useCallback(async () => {
+    const pages = Math.max(1, pageRef.current)
+    try {
+      const results = await Promise.all(
+        Array.from({ length: pages }, (_, i) =>
+          getWorkflows({
+            page: i + 1,
+            page_size: PAGE_SIZE,
+            search: filters.search || undefined,
+            status: filters.status || undefined,
+            exec_status: filters.execStatus || undefined,
+            node: filters.node || undefined,
+          })
+        )
+      )
+      const seen = new Set<string>()
+      const merged: Workflow[] = []
+      let totalCount = 0
+      for (const res of results) {
+        totalCount = Math.max(totalCount, res.data?.total ?? 0)
+        for (const w of res.data?.items || []) {
+          const key = String(w.id)
+          if (seen.has(key)) continue
+          seen.add(key)
+          merged.push(w)
+        }
+      }
+      hasMoreRef.current = pages * PAGE_SIZE < totalCount
+      setTotal(totalCount)
+      // 整段替换为服务端最新页内容：新工作流进头部、删除的消失、字段更新；
+      // 分页边界漂移挤出的尾部条目随滚动重拉（hasMore 已重算）
+      setWorkflows(merged)
+    } catch (err) {
+      console.error('Failed to revalidate workflows:', err)
+    }
+  }, [filters])
+
   useEffect(() => {
     if (firstLoadRef.current) {
       firstLoadRef.current = false
-      if (cached) return
+      if (cached) {
+        // 缓存先出首帧，后台对账拉齐离开期间的变更
+        void revalidate()
+        return
+      }
     }
     void loadPage(1, false)
     // loadPage 仅在 filters 变化时换引用，与 filtersKey 同步变化
-  }, [filtersKey, loadPage, cached])
+  }, [filtersKey, loadPage, cached, revalidate])
 
   // 数据 / 过滤条件变化时写回缓存（滚动位置取最近一次 onScroll 记录值）；
   // 超过上限时截断已加载列表并回退分页游标，保证缓存有界且无空洞
@@ -255,6 +307,8 @@ export default function WorkflowListPage() {
   // 此处就地更新缓存中对应工作流 —— 修复「画布改了图片 → 返回列表 → 再进画布
   // 还是旧图」的问题（之前列表缓存里的 yamlConfig 是改动前的旧对象，
   // 画布因 id 相同跳过 GET，直接用了旧 yamlConfig）。
+  // workflow.created/deleted 就地增删条目（本页未挂载期间的事件由挂载时
+  // revalidate() 对账补回；断线漏发由 onReconnect 重对账补回）。
   useEventStream('/api/v1/events', (type, data) => {
     if (type === 'execution.started' || type === 'execution.completed') {
       const payload = data as { workflow_id?: number | string; status?: string } | null
@@ -289,7 +343,30 @@ export default function WorkflowListPage() {
             : w
         )
       )
+      return
     }
+    if (type === 'workflow.created') {
+      const payload = data as Workflow | null
+      if (!payload || payload.id === undefined || payload.id === null) return
+      // 有过滤条件时无法在前端判定新工作流是否命中（exec_status/node 等只能服务端
+      // 判定），跳过就地插入——等下次挂载对账或过滤变更时由服务端筛选拉取
+      if (filters.search || filters.status || filters.execStatus || filters.node) return
+      if (workflowsRef.current.some((w) => String(w.id) === String(payload.id))) return
+      setWorkflows((prev) => [payload, ...prev])
+      setTotal((n) => n + 1)
+      return
+    }
+    if (type === 'workflow.deleted') {
+      const payload = data as { id?: number | string } | null
+      if (!payload || payload.id === undefined || payload.id === null) return
+      const id = String(payload.id)
+      if (!workflowsRef.current.some((w) => String(w.id) === id)) return
+      setWorkflows((prev) => prev.filter((w) => String(w.id) !== id))
+      setTotal((n) => Math.max(0, n - 1))
+    }
+  }, () => {
+    // SSE 断线重连：断线期间的增删改不会补发，对已加载页做一次静默对账
+    void revalidate()
   })
 
   // 滚动到底部附近时懒加载下一页；同时记录滚动位置供返回列表时复位
