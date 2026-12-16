@@ -194,17 +194,23 @@ func authToken() string {
 	if env := strings.TrimSpace(os.Getenv("FLOWX_STUDIO_AUTH_TOKEN")); env != "" {
 		return env
 	}
-	dataDir := strings.TrimSpace(os.Getenv("FLOWX_STUDIO_DATA_DIR"))
-	if dataDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return ""
-		}
-		dataDir = filepath.Join(home, ".flowx-studio")
-	}
+	dataDir := studioDataDir()
 	raw, err := os.ReadFile(filepath.Join(dataDir, "auth.token"))
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+// studioDataDir 返回 Studio 数据目录：FLOWX_STUDIO_DATA_DIR > ~/.flowx-studio。
+// 钉住执行状态（pinned_execution.json）与 auth.token 同目录。
+func studioDataDir() string {
+	if env := strings.TrimSpace(os.Getenv("FLOWX_STUDIO_DATA_DIR")); env != "" {
+		return env
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".flowx-studio"
+	}
+	return filepath.Join(home, ".flowx-studio")
 }

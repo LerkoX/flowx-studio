@@ -66,6 +66,13 @@ func NewExecutionCmd() *cobra.Command {
 		newExecutionPauseCmd(),
 		newExecutionResumeCmd(),
 		newExecutionCancelCmd(),
+		newExecutionPinCmd(),
+		newExecutionUnpinCmd(),
+		newExecutionCurrentCmd(),
+		newExecutionAddNodeCmd(),
+		newExecutionSetParamCmd(),
+		newExecutionConnectCmd(),
+		newExecutionDoctorCmd(),
 	)
 	// YAML 快照历史：history / show-snap / diff / restore / undo（见 snapshot.go）
 	addSnapshotCommands(cmd, snapKindExecution)
@@ -81,9 +88,11 @@ func newExecutionYAMLCmd() *cobra.Command {
 		Use:   "yaml",
 		Short: "Print the execution's runtime snapshot YAML (edit it and pass to execution continue --file)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if id <= 0 {
-				return fmt.Errorf("--id is required")
+			resolvedID, err := resolveExecutionID(cmd.Context(), id)
+			if err != nil {
+				return err
 			}
+			id = resolvedID
 			data, err := do(cmd.Context(), http.MethodGet,
 				"/executions/"+strconv.FormatInt(id, 10)+"/yaml", nil, nil)
 			if err != nil {
@@ -104,7 +113,7 @@ func newExecutionYAMLCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (required)")
+	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (default: pinned execution)")
 	return cmd
 }
 
@@ -158,9 +167,11 @@ func newExecutionGetCmd() *cobra.Command {
 		Use:   "get",
 		Short: "Get execution detail including metadata (params and node-extracted data)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if id <= 0 {
-				return fmt.Errorf("--id is required")
+			resolvedID, err := resolveExecutionID(cmd.Context(), id)
+			if err != nil {
+				return err
 			}
+			id = resolvedID
 			data, err := do(cmd.Context(), http.MethodGet,
 				"/executions/"+strconv.FormatInt(id, 10), nil, nil)
 			if err != nil {
@@ -182,7 +193,7 @@ func newExecutionGetCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (required)")
+	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (default: pinned execution)")
 	return cmd
 }
 
@@ -192,9 +203,11 @@ func newExecutionNodesCmd() *cobra.Command {
 		Use:   "nodes",
 		Short: "List node statuses and outputs (return data) of an execution",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if id <= 0 {
-				return fmt.Errorf("--id is required")
+			resolvedID, err := resolveExecutionID(cmd.Context(), id)
+			if err != nil {
+				return err
 			}
+			id = resolvedID
 			data, err := do(cmd.Context(), http.MethodGet,
 				"/executions/"+strconv.FormatInt(id, 10)+"/nodes", nil, nil)
 			if err != nil {
@@ -220,7 +233,7 @@ func newExecutionNodesCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (required)")
+	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (default: pinned execution)")
 	return cmd
 }
 
@@ -233,9 +246,11 @@ func newExecutionLogsCmd() *cobra.Command {
 		Use:   "logs",
 		Short: "Query execution logs, optionally filtered by node and level",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if id <= 0 {
-				return fmt.Errorf("--id is required")
+			resolvedID, err := resolveExecutionID(cmd.Context(), id)
+			if err != nil {
+				return err
 			}
+			id = resolvedID
 			q := url.Values{}
 			if nodeID != "" {
 				q.Set("node_id", nodeID)
@@ -290,7 +305,7 @@ func newExecutionLogsCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (required)")
+	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (default: pinned execution)")
 	cmd.Flags().StringVar(&nodeID, "node", "", "filter by node ID")
 	cmd.Flags().StringVar(&level, "level", "", "filter by level (debug|info|warn|error|fatal)")
 	cmd.Flags().IntVar(&limit, "limit", 200, "max logs to return")
@@ -313,9 +328,11 @@ func newExecutionContinueCmd() *cobra.Command {
 			if maybePrintSchema("execution continue") {
 				return nil
 			}
-			if id <= 0 {
-				return fmt.Errorf("--id is required. Run `flowx-studio execution continue --schema` for the parameter contract")
+			resolvedID, err := resolveExecutionID(cmd.Context(), id)
+			if err != nil {
+				return err
 			}
+			id = resolvedID
 			// --from：先把指定节点及其全部下游重置为未执行态，再走正常续跑流程
 			// （可叠加 --file 修改被重置节点的配置，实现「从某节点改参重跑」）。
 			// --from 支持多值逗号分隔：--from A,B,C 批量重置（并集去重）。
@@ -413,7 +430,7 @@ func newExecutionContinueCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (required)")
+	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (default: pinned execution)")
 	cmd.Flags().StringVar(&file, "file", "", "new workflow YAML ('-' for stdin) to update the graph before continuing; successful nodes are skipped, failed/cancelled/unrun nodes (re)execute")
 	cmd.Flags().BoolVar(&follow, "follow", false, "follow the SSE log stream until the execution finishes")
 	cmd.Flags().BoolVar(&noRun, "no-run", false, "only update the execution snapshot (requires --file), do not run; continue later without --file to execute the new nodes")
@@ -446,7 +463,7 @@ func newExecutionPauseCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (required)")
+	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (default: pinned execution)")
 	return cmd
 }
 
@@ -480,7 +497,7 @@ func newExecutionResumeCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (required)")
+	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (default: pinned execution)")
 	cmd.Flags().BoolVar(&follow, "follow", false, "follow the SSE log stream until the execution finishes")
 	return cmd
 }
@@ -510,7 +527,7 @@ func newExecutionCancelCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (required)")
+	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (default: pinned execution)")
 	return cmd
 }
 

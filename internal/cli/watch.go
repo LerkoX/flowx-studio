@@ -71,9 +71,11 @@ Examples:
   flowx-studio execution watch --id 2237 --follow-logs      # 全量日志
   flowx-studio execution watch --id 2237 --json             # 逐事件 JSON 行`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if id <= 0 {
-				return fmt.Errorf("--id is required")
+			resolvedID, err := resolveExecutionID(cmd.Context(), id)
+			if err != nil {
+				return err
 			}
+			id = resolvedID
 			w := &execWatcher{
 				id:           id,
 				allLogs:      allLogs,
@@ -90,7 +92,7 @@ Examples:
 			return w.run(cmd.Context())
 		},
 	}
-	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (required)")
+	cmd.Flags().Int64Var(&id, "id", 0, "execution ID (default: pinned execution)")
 	cmd.Flags().BoolVar(&allLogs, "follow-logs", false, "print every log line (default: only warn/error)")
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "print only node transitions of interest, failures and the final result")
 	cmd.Flags().DurationVar(&stallTimeout, "stall-timeout", 5*time.Minute, "warn and exit 4 when no progress event arrives within this window (0 disables)")
@@ -596,7 +598,7 @@ func (w *execWatcher) handleEvent(ev sseEvent) (bool, error) {
 // stallCheck 停滞判定：只把「完全没有任何真实事件（ping 不算进展）」当卡死。
 // 首次越界只告警，连续 2 个窗口无事件才退出（长采样/大模型加载期日志稀疏）。
 // ping/keep-alive 事件也必须走到这里——否则每 30s 一个 ping 会永久绕过停滞判定
-//（2026-12-10 修复：此前 ping case 提前 return，stall 形同虚设）。
+// （2026-12-10 修复：此前 ping case 提前 return，stall 形同虚设）。
 func (w *execWatcher) stallCheck() (bool, error) {
 	if w.stallTimeout > 0 && time.Since(w.progress) > w.stallTimeout {
 		if w.stallWarned {

@@ -43,13 +43,18 @@ description: 使用 FlowX Studio 编排与运行流水线。当用户要求创�
 | 禁用/启用执行器（docker 实例；禁用后类型解析跳过、按名引用报错；默认执行器禁止禁用） | `flowx-studio executor disable --id <N>` / `executor enable --id <N>` |
 | 测试 docker 执行器与 daemon 的连接状态（不创建容器；仅 docker 实例；失败退出码 1） | `flowx-studio executor test --id <N>` |
 | 列出执行实例 | `flowx-studio execution list [--workflow <N>] [--status success] --json` |
-| 查询执行详情（metadata/参数） | `flowx-studio execution get --id <E> --json` |
-| 导出执行的快照 YAML（独立图定义） | `flowx-studio execution yaml --id <E> > snap.yaml` |
-| 查询节点状态与返回数据 | `flowx-studio execution nodes --id <E> --json` |
-| 查询节点日志 | `flowx-studio execution logs --id <E> [--node <节点ID>] [--level error] --json` |
-| **实时监控执行（SSE，失败秒报）** | `flowx-studio execution watch --id <E> [--follow-logs] [--json] [--timeout 30m] [--stall-timeout 8m]` |
-| 续跑已结束的执行（可追加节点） | `flowx-studio execution continue --id <E> [--file wf.yaml] [--follow] [--no-run]` |
-| 从指定节点重置重跑（上游 SUCCESS 输出复用） | `flowx-studio execution continue --id <E> --from <节点ID> [--file 改配置] [--no-run 仅重置]` |
+| **钉住执行画布**（后续省略 `--id` 默认作用于该执行快照） | `flowx-studio execution pin --id <E>` / `execution unpin` / `execution current [--json]` |
+| 查询执行详情（metadata/参数） | `flowx-studio execution get [--id <E>] --json`（pinned 时可省 --id，下同） |
+| 导出执行的快照 YAML（独立图定义） | `flowx-studio execution yaml [--id <E>] > snap.yaml` |
+| 查询节点状态与返回数据 | `flowx-studio execution nodes [--id <E>] --json` |
+| 查询节点日志 | `flowx-studio execution logs [--id <E>] [--node <节点ID>] [--level error] --json` |
+| **实时监控执行（SSE，失败秒报）** | `flowx-studio execution watch [--id <E>] [--follow-logs] [--json] [--timeout 30m] [--stall-timeout 8m]` |
+| 续跑已结束的执行（可追加节点） | `flowx-studio execution continue [--id <E>] [--file wf.yaml] [--follow] [--no-run]` |
+| 从指定节点重置重跑（上游 SUCCESS 输出复用） | `flowx-studio execution continue [--id <E>] --from <节点ID> [--file 改配置] [--no-run 仅重置]` |
+| **钉住快照追加节点**（结构化改写快照，默认仅写不跑） | `flowx-studio execution add-node --node <ID> --ref <nodeRef> [--name ..] [--executor local] [--param k=v]... [--after A] [--edge-from X]... [--edge-to Y]... [--run]` |
+| **钉住快照改参数**（仅非 SUCCESS/RUNNING 节点） | `flowx-studio execution set-param --node <ID> --param k=v ... [--run]` |
+| **钉住快照接线**（上游输出绑定 + 自动加图边） | `flowx-studio execution connect --from <Node.field> --to <Node.param> [--run]` |
+| **对象存活检查**（metadata 里对象 ID 探活） | `flowx-studio execution doctor [--id <E>] [--service-url ..] [--service-token ..]` |
 | 结构化读/改 YAML（局部操作，避免全文进出上下文） | `flowx-studio yaml graph/nodes/get <file>`；`yaml add-node/add-edge/remove-edge <file>` |
 | 暂停运行中的执行（层边界生效） | `flowx-studio execution pause --id <E>` |
 | 恢复已暂停的执行 | `flowx-studio execution resume --id <E> [--follow]` |
@@ -108,7 +113,17 @@ description: 使用 FlowX Studio 编排与运行流水线。当用户要求创�
 ## 排障速查（实战经验）
 
 - **补救最小化原则（用户明确要求）**：修复失败时尽量不影响已生成（SUCCESS）的步骤——**禁止为了修一个失败节点去重置/重跑它的上游成功节点**。典型场景：下游节点报对象 `not found / 从未创建过`（服务端对象被 LRU 逐出/过期），**正解 = 新增一套 loader 节点（如 QwenTrLoad2/TeLoad2/VaeLoad2/Pipe2）+ 把失败节点的输入改接新 loader 的输出**，旧装配节点保持 SUCCESS 一字不动（2026-12-05 exec 2237 实战：H3 LRU 逐出 Qwen 对象后 GenS01Scene 404，新增 4 装配节点改接即跑通，全程未动任何已生成步骤）。
-- **画布钉住规则（用户口令触发，最高优先）**：用户说「钉住 / 钉在 exec <E> / 在这个画布上继续」后，该执行实例 <E> 的快照就是画布的唯一事实来源，此后一律遵守：① 加节点/改配置一律 `execution yaml --id <E>` 现拉快照 → 编辑 → `execution continue --id <E> --file <快照>`（要暂存不跑就加 `--no-run`）；② **禁止** `workflow create`（不新建工作流）、**禁止** `workflow update --file`（不写图纸定义）、**禁止** `workflow run`（不新建执行），运行一律 `execution continue --id <E>`；③ 编辑基座必须是现拉的执行快照（不依赖本地旧副本），旧 SUCCESS 节点一字不动；④ 用户说「解除钉住」后此规则失效，恢复常规流程。钉住期间把 exec id 记住，后续会话提到「这个画布」即指该执行快照。
+- **画布钉住规则（用户口令触发，最高优先；程序化模式已内置）**：用户说「钉住 / 钉住画布 / 钉住 <E> / 在这个画布上继续」时，**钉住的是执行实例 <E> 的画布快照，不是 workflow 列表置顶，也不是新建/修改 workflow**。标准流程：
+  1. `flowx-studio execution pin --id <E>`（状态落 `<data-dir>/pinned_execution.json`；`execution current` 查看/刷新状态；`execution unpin` 解除）。之后 `get/yaml/nodes/logs/watch/continue/add-node/set-param/connect/doctor` 省略 `--id` 默认作用于该执行快照（也可显式 `--id` 临时覆盖）。
+  2. 需要加分支/改参数时用结构化命令（内部自动现拉最新快照 → 改 YAML → `POST /executions/:id/continue {"run":false}` 写回快照，**不改 workflow 定义**）：
+     - `execution add-node --node TelaLoad --ref tela-load@1.0.0 --param checkpoint=... --edge-from TelaLora`（新节点默认 `executor: local`；支持 `--after` 终态边改挂、`--edge-from/--edge-to` 多边）
+     - `execution set-param --node TelaGen --param frames=243`（`SUCCESS`/`RUNNING` 节点拒绝修改，需先 `continue --from <节点> --no-run` 重置）
+     - `execution connect --from LoadChar.image --to TelaGen.image`（设置 `{{ LoadChar.image }}` 绑定并幂等加图边）
+     - 三个命令默认只写快照不执行；确认无误后 `execution continue --id <E>`（或加 `--run` 一步执行），再用 `execution watch` 盯。
+  3. 编辑前先 `execution doctor [--id <E>]`：检查执行状态、快照是否存在、metadata 里的 image/video/audio 对象 ID 是否仍被推理服务持有（404=已过期）。过期对象不要动旧 SUCCESS 节点：用 `add-node` 新增 `load-image`/`load-video`（或 checkpoint-restore）重传已落盘产物，`connect` 重绑下游失败节点后再 `continue`（服务端对象缓存默认开，但跨服务/清缓存仍可能丢）。
+  4. **禁止**：`workflow create`（不新建工作流）、`workflow update --file`（不写图纸定义）、`workflow run`（不新建执行）。运行一律 `execution continue --id <E>`；旧 SUCCESS 节点一字不动；新节点直接写编写态（`config.nodeRef` + `config.params` + `config.executor`），展开器自动物化。
+  5. 用户说「解除钉住」或改钉别的执行（重新 `execution pin --id <E2>`）后按新目标执行。
+  典型示例（钉住 2480 继续创作）：`execution pin --id 2480` → `execution doctor` → 新增角色/背景 LoadImage 节点 + tela 链（`add-node`/`connect`）→ `execution continue` → `execution watch`。全程不碰 workflow。
 - **`workflow run` 不支持参数覆盖**：改参数要 `workflow update --file` 后重跑，不要找 run 的传参入口。
 - **流水线模板不支持字符串内嵌变量**（只有整值替换）——`"prefix-{{ Param.x }}-suffix"` 不生效，需要拼接就在节点侧做。
 - **`node list` 默认分页 20 条/页**：校验 nodeRef 是否齐全时要翻页或用 API `page_size=50`，漏看会误判节点不存在。
