@@ -146,6 +146,14 @@ func TestNodeCheckExecutorContract(t *testing.T) {
 			wantIssue: "supportedTypes 不含 docker",
 		},
 		{
+			name: "只声明 bundled 未声明 supportedTypes → types 为空数组而非 nil",
+			pkg: &NodePackage{
+				Image:    "repo/nodes:v1.6.0",
+				Executor: NodeExecutorConfig{Bundled: true},
+			},
+			wantIssue: "supportedTypes 不含 docker",
+		},
+		{
 			name: "preferredType 不在 supportedTypes 内",
 			pkg: &NodePackage{
 				Image: "repo/nodes:v1.6.0",
@@ -183,6 +191,9 @@ func TestNodeCheckExecutorContract(t *testing.T) {
 			}
 			if n.ExecutorCheck.DockerOK != tc.wantDockOK {
 				t.Errorf("DockerOK = %v, want %v", n.ExecutorCheck.DockerOK, tc.wantDockOK)
+			}
+			if n.ExecutorCheck.Types == nil {
+				t.Error("Types = nil, want non-nil slice (JSON [] contract)")
 			}
 			if tc.wantIssue == "" {
 				if len(n.ExecutorCheck.Issues) != 0 {
