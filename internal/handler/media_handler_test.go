@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -118,6 +119,10 @@ func TestMediaHandlerSymlinkEscape(t *testing.T) {
 	}
 	link := filepath.Join(root, "link.mp4")
 	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			// Windows 普通用户创建符号链接需要 SeCreateSymbolicLinkPrivilege（或开发者模式）。
+			t.Skipf("symlink creation is unavailable in this Windows environment: %v", err)
+		}
 		t.Fatal(err)
 	}
 	r, _ := setupMediaRouter(t, root)

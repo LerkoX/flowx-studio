@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -106,8 +107,11 @@ func TestMediaStore_MaterializeAndLatest(t *testing.T) {
 	if mj["url"] != ts.URL || mj["token"] != "tok" {
 		t.Fatalf("manifest wrong: %v", mj)
 	}
-	if fi, _ := os.Stat(man); fi.Mode().Perm() != 0600 {
-		t.Fatalf("manifest perm = %v, want 0600", fi.Mode().Perm())
+	// Windows 不通过 POSIX mode bits 表达访问控制，文件权限由目录 ACL 决定。
+	if runtime.GOOS != "windows" {
+		if fi, _ := os.Stat(man); fi.Mode().Perm() != 0600 {
+			t.Fatalf("manifest perm = %v, want 0600", fi.Mode().Perm())
+		}
 	}
 }
 

@@ -14,6 +14,8 @@ func setupHome(t *testing.T, yaml string) string {
 	viper.Reset()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	// Windows 上 os.UserHomeDir 读取 USERPROFILE；一并指向临时 home，避免读到真实用户目录。
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("FLOWX_STUDIO_MEDIA_ROOTS", "")
 	t.Setenv("FLOWX_STUDIO_MEDIA_UPLOAD_DIR", "")
 	if yaml != "" {
