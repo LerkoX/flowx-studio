@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/LerkoX/flowx-studio/internal/config"
@@ -64,7 +63,7 @@ func NewServerStartCmd() *cobra.Command {
 				"--host", cfg.Server.Host)
 			child.Stdout = logFile
 			child.Stderr = logFile
-			child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			detachDaemonProcess(child)
 			if err := child.Start(); err != nil {
 				return fmt.Errorf("failed to start server process: %w", err)
 			}
@@ -111,7 +110,8 @@ func stateURL(st serverState) string {
 	return fmt.Sprintf("http://%s:%d", host, st.Port)
 }
 
-// NewServerStopCmd 创建 `server stop` 子命令：SIGTERM 优雅停止。
+// NewServerStopCmd 创建 `server stop` 子命令。
+// Unix 发送 SIGTERM 请求优雅退出；Windows 没有 POSIX SIGTERM，使用系统进程终止 API。
 func NewServerStopCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "stop",
@@ -130,17 +130,18 @@ func NewServerStopCmd() *cobra.Command {
 				return nil
 			}
 
-			if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+			if err := singleton.TerminateProcess(pid); err != nil {
 				return fmt.Errorf("failed to stop server (pid %d): %w", pid, err)
 			}
 			for i := 0; i < 50; i++ {
 				if _, still := singleton.FindRunning(pidFile, "server"); !still {
+					_ = os.Remove(pidFile)
 					fmt.Printf("Server stopped pid=%d\n", pid)
 					return nil
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
-			return fmt.Errorf("server (pid %d) did not exit within 5s after SIGTERM", pid)
+			return fmt.Errorf("server (pid %d) did not exit within 5s after stop request", pid)
 		},
 	}
 }
