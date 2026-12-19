@@ -266,6 +266,8 @@ export default {
     deleteConfirmTitle: 'Delete node',
     deleteConfirmMessage: 'Delete this node? Workflows referencing it will fail to run.',
     noDescription: 'No description',
+    renderErrorTitle: 'Unable to display node',
+    renderErrorHint: 'This node declaration or data may be incomplete; other nodes are unaffected. Check the error below or fix and re-import the package.',
     imageNode: 'Image node',
     view: 'View',
     test: 'Test',

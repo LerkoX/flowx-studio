@@ -7,6 +7,7 @@ import { getNode } from '@/services/nodeService'
 import { useConfirm } from '@/hooks/useConfirm'
 import { toast } from '@/stores/toastStore'
 import NodeCard from '@/features/node-manager/NodeCard'
+import NodeCardBoundary from '@/features/node-manager/NodeCardBoundary'
 import NodeDetailModal from '@/features/node-manager/NodeDetailModal'
 import NodeTestPanel from '@/features/node-manager/NodeTestPanel'
 import Select from '@/components/Select'
@@ -300,13 +301,18 @@ export default function NodeManagerPage() {
             >
               <AnimatePresence mode="popLayout">
                 {nodeGroups.map((versions) => (
-                  <NodeCard
+                  <NodeCardBoundary
                     key={versions[0].name}
-                    versions={versions}
-                    onView={handleViewNode}
-                    onTest={handleTestNode}
-                    onDelete={handleDeleteNode}
-                  />
+                    name={versions[0].displayName || versions[0].name}
+                    resetKey={versions.map((v) => `${v.id}:${v.updatedAt ?? ''}`).join('|')}
+                  >
+                    <NodeCard
+                      versions={versions}
+                      onView={handleViewNode}
+                      onTest={handleTestNode}
+                      onDelete={handleDeleteNode}
+                    />
+                  </NodeCardBoundary>
                 ))}
               </AnimatePresence>
             </motion.div>
