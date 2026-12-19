@@ -266,6 +266,8 @@ export default {
     deleteConfirmTitle: '删除节点',
     deleteConfirmMessage: '确定要删除这个节点吗？引用它的流水线将无法运行。',
     noDescription: '暂无描述',
+    renderErrorTitle: '节点显示异常',
+    renderErrorHint: '该节点的声明或数据可能不完整，其他节点不受影响；可在下方查看错误信息或修复节点包后重新导入。',
     imageNode: '镜像节点',
     view: '查看',
     test: '测试',
