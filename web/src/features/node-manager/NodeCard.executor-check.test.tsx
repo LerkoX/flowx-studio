@@ -99,4 +99,21 @@ describe('节点卡片执行器声明护栏', () => {
     expect(container.textContent).not.toContain('docker')
     await act(async () => root.unmount())
   }, 20000)
+
+  it('未声明 supportedTypes：types 为 null 或空数组时不崩溃，并保留告警', async () => {
+    for (const types of [null, []]) {
+      const { container, root } = await render({
+        ...base,
+        executorCheck: {
+          types,
+          bundled: true,
+          dockerOk: false,
+          issues: ['声明 executor.bundled 但 supportedTypes 不含 docker：声明互相矛盾'],
+        },
+      })
+      expect(container.textContent).toContain('声明不一致')
+      expect(container.textContent).not.toContain('仅本机')
+      await act(async () => root.unmount())
+    }
+  }, 20000)
 })

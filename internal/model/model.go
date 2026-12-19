@@ -139,7 +139,7 @@ func (n *Node) DeriveExecutor() {
 //
 // 声明自洽 ≠ 真在镜像里，两者结合才可信（见计划 §23.3/§24.6）。
 type NodeExecutorCheck struct {
-	Types     []string `json:"types"`               // 声明允许的执行器类型
+	Types     []string `json:"types"`               // 声明允许的执行器类型；始终非 nil，空集合序列化为 []
 	Preferred string   `json:"preferred,omitempty"` // 偏好类型
 	Image     string   `json:"image,omitempty"`     // 节点包声明的镜像
 	Bundled   bool     `json:"bundled"`             // 是否声明代码已打进镜像
@@ -153,7 +153,9 @@ func (n *Node) checkExecutorContract() *NodeExecutorCheck {
 	if pkg == nil {
 		return nil
 	}
-	types := append([]string(nil), pkg.Executor.SupportedTypes...)
+	// JSON 契约是 string[]：没有 supportedTypes 时必须是 []，不能是 null，
+	// 否则前端对 executorCheck.types 调用 .map() 会崩溃。
+	types := append([]string{}, pkg.Executor.SupportedTypes...)
 	if len(types) == 0 && pkg.Executor.Type != "" {
 		// 旧版 executor.type：等价于只允许该类型
 		types = []string{pkg.Executor.Type}

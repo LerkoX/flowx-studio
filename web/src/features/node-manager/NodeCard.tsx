@@ -46,6 +46,7 @@ export default function NodeCard({ versions, onView, onTest, onDelete }: NodeCar
   const hasMultipleVersions = sortedVersions.length > 1
   // 执行器声明与一致性（后端 executorCheck）：列表接口即回传，无需额外请求
   const check = node.executorCheck
+  const checkTypes = check?.types ?? []
   const issues = check?.issues ?? []
 
   return (
@@ -110,9 +111,9 @@ export default function NodeCard({ versions, onView, onTest, onDelete }: NodeCar
       </div>
 
       {/* 执行器声明：支持类型 + 偏好；声明不一致（如选 docker 却未打包进镜像）直接提示 */}
-      {check && (
+      {check && (checkTypes.length > 0 || issues.length > 0) && (
         <div className="flex items-center gap-2 flex-wrap">
-          {check.types.map((execType) => (
+          {checkTypes.map((execType) => (
             <span
               key={execType}
               className={`inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full border ${
