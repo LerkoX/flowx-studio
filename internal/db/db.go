@@ -32,7 +32,13 @@ func New(dbPath string) (*DB, error) {
 
 	// 打开数据库：DSN 级 _pragma 对连接池中的每个连接生效；
 	// MaxOpenConns(1) 串行化进程内写事务，彻底避免 SQLITE_BUSY 静默丢写
-	dsn := dbPath + "?_fk=1&_pragma=busy_timeout(5000)"
+	//
+	// temp_store(MEMORY)：SQLite 的排序/临时 b-tree 不进磁盘临时文件。
+	// 少了它，ORDER BY ... LIMIT ? OFFSET ? 在保留行数超过 ~150 时会溢出到
+	// %TEMP% 写临时文件；宿主进程的临时目录不可写（沙箱/权限）时 SQLite 报
+	// 「unable to open database file (14)」——实测 page_size=100 的第 2 页即挂，
+	// 前端 loadNodes 循环拉全量分页直接抛错 → 节点面板空白。
+	dsn := dbPath + "?_fk=1&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)"
 	if !strings.Contains(dbPath, ":memory:") {
 		dsn += "&_pragma=journal_mode(WAL)"
 	}
