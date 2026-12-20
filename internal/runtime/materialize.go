@@ -2,7 +2,10 @@ package runtime
 
 import (
 	"fmt"
+	"os/exec"
 	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -43,11 +46,60 @@ func pickScriptDialect(executorType, shell string) scriptDialect {
 	if executorType != "local" {
 	return dialectBash
 	}
-	switch strings.ToLower(strings.TrimSpace(shell)) {
+	switch shellBaseName(effectiveShell(shell)) {
 	case "pwsh", "powershell":
 	return dialectPowerShell
 	}
 	return dialectBash
+}
+
+// effectiveShell 决定真正解释物化脚本的 shell：配置优先，没配置则按宿主系统探测。
+func effectiveShell(configured string) string {
+	if s := strings.TrimSpace(configured); s != "" {
+		return s
+	}
+	return detectHostShell()
+}
+
+// detectHostShell 按宿主系统探测默认 shell（与 flowx local 执行器同规则）：
+// Windows 优先 pwsh → powershell（都没有则 cmd），Unix 优先 bash → sh。
+func detectHostShell() string {
+	if runtime.GOOS == "windows" {
+		for _, name := range []string{"pwsh", "powershell"} {
+			if _, err := exec.LookPath(name); err == nil {
+				return name
+			}
+		}
+		return "cmd"
+	}
+	for _, name := range []string{"bash", "sh"} {
+		if _, err := exec.LookPath(name); err == nil {
+			return name
+		}
+	}
+	return "/bin/sh"
+}
+
+// DetectHostShell 暴露给执行器服务：local 执行器的默认 shell 按**系统探测**
+// （Windows：pwsh → powershell → cmd；Unix：bash → sh），
+// 与物化方言的判定同源，避免「方言按 pwsh、执行器却用 cmd」的错配。
+func DetectHostShell() string {
+	return detectHostShell()
+}
+
+// WindowsLocalShell 返回 Windows 上应写进 local 执行器配置的 shell；
+// 非 Windows 返回空串（Unix 保持不配：默认 /bin/sh 解释 bash 脚本）。
+func WindowsLocalShell() string {
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	return detectHostShell()
+}
+
+// shellBaseName 取 shell 的可执行名（去目录、去 .exe），用于跨平台比较。
+func shellBaseName(shell string) string {
+	name := strings.ToLower(filepath.Base(strings.TrimSpace(shell)))
+	return strings.TrimSuffix(name, ".exe")
 }
 
 // materializer 物化脚本生成器（方言相关）。

@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/LerkoX/flowx-studio/internal/db"
 	"github.com/LerkoX/flowx-studio/internal/event"
 	"github.com/LerkoX/flowx-studio/internal/model"
+	dshruntime "github.com/LerkoX/flowx-studio/internal/runtime"
 	flowxdocker "github.com/LerkoX/flowx/executor/docker"
 )
 
@@ -49,17 +49,18 @@ func (s *ExecutorService) SetAudit(a *AuditService) {
 	s.audit = a
 }
 
-// EnsureLocalShell 在 Windows 上给 local 执行器补默认 shell=pwsh。
+// EnsureLocalShell 在 Windows 上给 local 执行器补默认 shell（按**系统探测**，不写死）。
 //
 // 为什么：节点包在 local 执行器上会被「物化」成一条脚本，而脚本方言必须匹配
 // 真正解释它的 shell。flowx 的 local 执行器在 Windows 上只认**字面量**
-// pwsh / powershell（否则走 cmd /C，认不了 bash 的 $(...)）——没配 pwsh 时
-// 节点包必然报「'FLOWX_WORK_DIR' 不是内部或外部命令」。
+// pwsh / powershell（否则走 cmd /C，认不了 bash 的 $(...)）——不配就节点包跑不了。
 //
-// 只在「未配置 shell」时补默认值，不覆盖用户显式设置（cmd 等仍然可用，
-// 但那样只能跑内联节点）。非 Windows 宿主不动（默认 sh 跑 bash 脚本）。
+// 探测与物化方言同源（runtime.DetectHostShell）：Windows 优先 pwsh → powershell，
+// 都没有就不配（回落 cmd）；Unix 保持不配（默认 /bin/sh 解释 bash 脚本）。
+// 只在「未配置 shell」时补默认值，不覆盖用户显式设置。
 func (s *ExecutorService) EnsureLocalShell() error {
-	if runtime.GOOS != "windows" {
+	shell := dshruntime.WindowsLocalShell()
+	if shell == "" {
 		return nil
 	}
 	inst, err := s.ResolveTypeForNode("local")
@@ -76,7 +77,7 @@ func (s *ExecutorService) EnsureLocalShell() error {
 	for k, v := range inst.Config {
 		cfg[k] = v
 	}
-	cfg["shell"] = "pwsh"
+	cfg["shell"] = shell
 	cfgJSON, err := json.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("invalid executor config: %w", err)
@@ -86,7 +87,7 @@ func (s *ExecutorService) EnsureLocalShell() error {
 		return fmt.Errorf("failed to set local executor shell: %w", err)
 	}
 	inst.Config = cfg
-	s.auditRecord("update_executor", fmt.Sprintf("%d", inst.ID), "shell=pwsh (windows default)")
+	s.auditRecord("update_executor", fmt.Sprintf("%d", inst.ID), "shell="+shell+" (windows detect)")
 	s.publish("executor.updated", inst)
 	return nil
 }

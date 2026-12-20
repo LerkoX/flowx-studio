@@ -9,6 +9,7 @@ import (
 )
 
 func TestPickScriptDialect(t *testing.T) {
+	absPwsh := filepath.Join("C:", "Program Files", "PowerShell", "7", "pwsh.exe")
 	cases := []struct {
 		name  string
 		exec  string
@@ -18,9 +19,9 @@ func TestPickScriptDialect(t *testing.T) {
 		{name: "local pwsh", exec: "local", shell: "pwsh", want: dialectPowerShell},
 		{name: "local powershell", exec: "local", shell: "powershell", want: dialectPowerShell},
 		{name: "local pwsh 大小写/空白", exec: "local", shell: " PWSH ", want: dialectPowerShell},
-		{name: "local 未配置 shell → bash（历史行为）", exec: "local", shell: "", want: dialectBash},
-		{name: "local cmd → bash（历史行为）", exec: "local", shell: "cmd", want: dialectBash},
-		{name: "local 绝对路径 → bash（执行器只认字面量）", exec: "local", shell: `C:\Program Files\PowerShell\7\pwsh.exe`, want: dialectBash},
+		{name: "local pwsh 绝对路径（按可执行名比较）", exec: "local", shell: absPwsh, want: dialectPowerShell},
+		{name: "local cmd", exec: "local", shell: "cmd", want: dialectBash},
+		{name: "local bash（Unix 默认）", exec: "local", shell: "bash", want: dialectBash},
 		{name: "docker 容器内恒为 bash", exec: "docker", shell: "", want: dialectBash},
 		{name: "docker + pwsh 仍是 bash（容器里是 bash）", exec: "docker", shell: "pwsh", want: dialectBash},
 	}
@@ -30,6 +31,17 @@ func TestPickScriptDialect(t *testing.T) {
 				t.Errorf("dialect = %v, want %v", got, tc.want)
 			}
 		})
+	}
+
+	// 未配置 shell → 按宿主系统探测（与 flowx local 执行器 detectDefaultShell 同规则）
+	want := dialectBash
+	switch shellBaseName(detectHostShell()) {
+	case "pwsh", "powershell":
+		want = dialectPowerShell
+	}
+	if got := pickScriptDialect("local", ""); got != want {
+		t.Errorf("未配置 shell 时 dialect = %v, want %v（宿主探测到的 shell=%s）",
+			got, want, detectHostShell())
 	}
 }
 
