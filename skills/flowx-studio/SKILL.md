@@ -1,6 +1,6 @@
 ---
 name: flowx-studio
-description: 使用 FlowX Studio 编排与运行流水线。当用户要求创建/修改/运行工作流（workflow）、导入节点、查询执行实例的日志/节点返回数据/metadata、续跑已结束的执行（追加节点或从指定节点重跑）、或管理推理侧存档（checkpoint）时使用。server 未运行时先执行 `flowx-studio server start` 启动（见「Server 生命周期」）。开发新节点包请用 flowx-node-dev skill。
+description: 使用 FlowX Studio 编排与运行流水线。当用户要求创建/修改/运行工作流（workflow）、导入节点、查询执行实例的日志/节点返回数据/metadata、续跑已结束的执行（追加节点或从指定节点重跑）、或管理推理侧存档（checkpoint）时使用；在 Windows 本机上编排推理流水线时同样使用（节点包已支持：local 执行器用 pwsh 物化，见「Windows 本地执行器」）。server 未运行时先执行 `flowx-studio server start` 启动（见「Server 生命周期」）。开发新节点包请用 flowx-node-dev skill。
 ---
 
 # FlowX Studio
@@ -132,6 +132,10 @@ description: 使用 FlowX Studio 编排与运行流水线。当用户要求创�
 - **`load-image` 节点参数名是 `image_path`**（不是 `image`），引用其输出是 `image`；`load-video`/`load-image` 读的是**节点执行机本地路径**，不是服务端路径。
 - **`save-video` 的 video 是参数不是图边**：在 yaml 里写 `config.params.video: "{{ 上游.video }}"`，不要试图在 Graph 里接线。
 - **服务端对象是内存态**（重启即 404）：跨重启续跑用 `--from` 重置 loader 类节点重建，或把已落盘产物 `POST /images` 重传成新对象再改引用；长期方案是推理侧 `OBJECT_DISK_CACHE=1` 磁盘缓存 + checkpoint 存档节点（`checkpoint-save`/`checkpoint-restore`）。
+- **Windows 上节点包报 `'FLOWX_WORK_DIR' 不是内部或外部命令`**：该执行器没配 `shell: pwsh`（落到了 `cmd /C`）。把 local 执行器的 shell 配成 `pwsh` 即可；见「Windows 本地执行器」。
+- **内联节点报 `{{ 上游.字段 }} 无法解析`**：图里缺入边。引用上游输出的节点必须在图上位于其上游，否则两者并行起跑、拿不到值。
+- **推理侧报 `unknown op 'sd.xxx'`**：算子名要带 `@版本戳`；先 `GET /ops` 拿注册表按基名解析，别写死版本。
+- **节点日志中文全是乱码**：studio.db 的 `execution_logs.message` 里可能是 GBK 字节，用 `cast(message as blob)` 读出再按 gbk 解码。
 
 ## 监控纪律（2026-12-08 复盘后必读）
 
@@ -265,6 +269,110 @@ Executors:
 ```
 
 - `id`、`runtime` 是快照/运行时字段，编写新流水线时不要手写；已物化的快照节点带 `steps`，按快照编辑规则处理。
+
+## Windows 本地执行器（节点包已支持；2026-12-20 起）
+
+**结论先行**：Windows 上用 `local` 执行器跑**节点包（nodeRef）现在可以了**——
+Studio 会按执行器的 shell 生成对应方言的物化脚本（`shell: pwsh` → PowerShell 方言）。
+若报 `'FLOWX_WORK_DIR' 不是内部或外部命令`，说明该执行器**没配 pwsh**（落到了 `cmd /C`）。
+
+| 环节 | 代码位置 | 行为 |
+| --- | --- | --- |
+| 节点物化 | `internal/runtime/materialize.go` | 按方言生成脚本：bash（`mktemp -d` / `trap` / `cp`）或 **PowerShell**（`New-Item` / `Copy-Item` / `try-finally` / `exit $flowxExit`） |
+| 方言判定 | `materialize.go: pickScriptDialect` | **脚本方言必须匹配真正解释它的 shell**：docker/k8s 恒为 bash（容器里是 Linux）；local 看执行器 `config.shell`（只认字面量 `pwsh` / `powershell`） |
+| 执行 | flowx `executor/local/local.go` 的 `createCommand` | `runtime.GOOS == "windows"`：shell 为 `pwsh`/`powershell` → `pwsh -Command`，否则 `cmd /C`（**没有 bash/sh 分支**） |
+
+要点与坑：
+
+- **local 执行器在 Windows 上默认已是 `shell: pwsh`**（Studio 启动时补默认值，只补未配置的）。
+  要改回 cmd：执行器页面把 local 的 `shell` 显式设成 `cmd`——那样只能跑内联节点。
+- **节点工作目录在 Studio 数据目录下**（`<data.dir>/node-work/flowx-node-<guid>`），
+  不用 `%TEMP%`：宿主可能限制临时目录（沙箱/ACL），建目录会被拒。
+- **节点进程只能写工作区**：`output_dir` 之类路径要落在工作区内
+  （写用户主目录会 `PermissionError`）。
+- 物化脚本里 `exit $flowxExit` 是必需的：`pwsh -Command` 只认**最后一条语句**的结果，
+  finally 块在末尾会把退出码抹成 0。
+- 节点包自身的 POSIX 假设（历史坑）：共享客户端 `flowx_client.py` 曾直接引用
+  `signal.SIGHUP`（Windows 没有）→ 节点一提交远程任务就 `AttributeError`；
+  现在按 `getattr(signal, "SIGHUP", None)` 取可用信号。
+- 重依赖节点包（torch/diffusers 那批）仍然只能走 **docker 执行器**；本地能跑的是
+  纯 stdlib / 只走 HTTP 调推理服务的那批。
+
+三条出路（现状）：
+
+1. **local + pwsh**（本机默认）：节点包可直接跑，纯 stdlib 节点够用。
+2. **配 docker 执行器**（节点包的原生形态）：重依赖节点包用这条，节点上写
+   `config.executor: {type: docker, ref: <实例>}`。
+3. **内联 pwsh 节点 + 外部脚本桥接**（不需要节点包时）：见下。
+
+### 内联 pwsh 节点模板（Windows 可用）
+
+每个内联节点跑一条命令，stdout 打印 `flowx-yaml` 围栏块，下游用 `{{ 上游.字段 }}` 取值：
+
+```yaml
+Executors:
+  local-pwsh:
+    type: local
+    config:
+      shell: pwsh
+      timeout: 1800s
+Nodes:
+  Ensure:
+    name: 健康检查
+    executor: local-pwsh
+    steps:
+      - name: health
+        run: |
+          & 'D:\path\python.exe' 'D:\path\bridge.py' health --url 'http://127.0.0.1:8101' --token 'xxx'
+    extract:
+      type: codec-block
+```
+
+内联 pwsh 节点实战约束（每条都是踩过的坑）：
+
+| 现象 | 真因 | 处理 |
+| --- | --- | --- |
+| `管道元素中 '&' 后面的表达式生成了无效对象` | `Executors.<名>.config.env` 的变量**没进到进程环境**，`$env:XXX` 展开成空 | 别依赖执行器 env，路径/URL/token **写成命令字面量** |
+| `unrecognized arguments: --url ...` | 脚本用 argparse，全局选项必须放在子命令**前面** | 给每个子命令也挂一份全局选项（`parents=[common]`），两个位置都能用 |
+| `Expecting ',' delimiter: ... char N`（N≈JSON 长度） | `--inputs '{...}'` 的 JSON **少写一个 `}`** | 写完手工数括号，`{"$id": "..."}` 这类嵌套最容易漏外层 |
+| `PermissionError: 拒绝访问 C:\Users\<用户>\xxx` | 执行器进程在用户目录没有建目录权限 | 输出落工作区，别用 `~/xxx` |
+| `节点 X 参数 y 的绑定 {{ A.z }} 无法解析` | 图里 X **没有 A 的入边**，两节点并行起跑，上游还没产出 | 给引用上游输出的节点补图边（`A --> X`） |
+| `$` 被 shell 吞掉 | 命令里的 `$id` 在双引号里会被展开 | JSON 整体用**单引号**包裹（`--inputs '{...}'`） |
+
+### 图边与绑定的先后依赖
+
+数据走 `config.params` 绑定，但**执行顺序只由 Graph 的边决定**。引用了上游输出的节点
+必须在图上位于其上游，否则并行起跑、绑定拿不到值（报「无法解析」或拿到空串）。
+典型：健康检查节点同时给「加载」和「空 Latent」供 `service_url` 时，**两个下游都要有它的入边**。
+
+## 接入推理服务（算子侧）
+
+节点包最终都落到推理服务的算子运行时（`POST /graph` / `POST /op` / `POST /jobs`）。
+直接用 REST 编排（不走节点包）时：
+
+- **算子名带 `@版本戳`**：服务端把插件算子注册成 `sd.sample@98b61fdbdda8` 这种形式，插件升级后缀就变。写死版本号会在插件更新后报 `unknown op`。**先 `GET /ops` 拿注册表，按基名（去掉 `@` 后缀）解析当前完整名**。
+- **算子图格式**：`{"nodes": {"1": {"op": "<算子名>", "inputs": {...}}}}`；同图内引用上游产物用 `["节点号", "端口名"]`。
+- **跨节点/跨调用引用对象用 `{"$id": "<对象id>"}`**（`POST /op` 的写法）。
+- **长任务走异步**：`POST /jobs` → `job_id`，轮询 `GET /jobs/{id}` 看 `status`/`progress`（`{current,total,percent}`）；`done` 时 `result` 与 `POST /graph` 同构。同步 `POST /graph` 只适合秒级任务。
+- **下载产物**：`GET /images/{image_id}` 取 PNG（`?thumb=N` 取 JPEG 缩略图）。
+- **对象有 TTL**（默认 1 小时，`OBJECT_TTL_SECONDS`）：跑完立刻下载，别隔久再取图。
+- **令牌**：`INFERENCE_TOKEN` 是服务端必填项，客户端一律 `Authorization: Bearer <token>`。本地部署拿不到时可以从服务进程环境里读（Windows 用 psutil 读 `uvicorn app.main:app` 进程的 environ）。
+
+## REST API（脚本化调用）
+
+CLI 覆盖不到的编排场景走 REST（Base `http://127.0.0.1:8080`）：
+
+| 任务 | 请求 |
+| --- | --- |
+| 导入/创建工作流 | `POST /api/v1/workflows`，body `{"name":..., "yamlConfig":"<整份 YAML 字符串>", "status":"draft"}` |
+| 运行 | `POST /api/v1/workflows/:id/run` → `{"data":{"executionId":N}}` |
+| 轮询执行 | `GET /api/v1/executions/:id` → `status` / `metadata` / `errorMessage` |
+| 更新工作流 | `PUT /api/v1/workflows/:id`（同 body，省略字段保留原值） |
+| 删除工作流 | `DELETE /api/v1/workflows/:id` |
+
+- 认证：`Authorization: Bearer <token>`，token 在 `<data-dir>/auth.token`（CLI 自动读，脚本要自己带）。
+- 节点级日志在 studio.db 的 `execution_logs` 表；**消息可能是 GBK 字节**（`cast(message as blob)` 读出再 gbk 解码，否则中文报错全是乱码）。
+- 调试别整份 dump 工作流列表：响应里带每条工作流的完整 YAML。
 
 ## 典型流程
 

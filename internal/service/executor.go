@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -46,6 +47,48 @@ func NewExecutorService(database *db.DB, bus *event.Bus) *ExecutorService {
 // SetAudit 注入审计服务（可选）；审计写入失败不影响主流程
 func (s *ExecutorService) SetAudit(a *AuditService) {
 	s.audit = a
+}
+
+// EnsureLocalShell 在 Windows 上给 local 执行器补默认 shell=pwsh。
+//
+// 为什么：节点包在 local 执行器上会被「物化」成一条脚本，而脚本方言必须匹配
+// 真正解释它的 shell。flowx 的 local 执行器在 Windows 上只认**字面量**
+// pwsh / powershell（否则走 cmd /C，认不了 bash 的 $(...)）——没配 pwsh 时
+// 节点包必然报「'FLOWX_WORK_DIR' 不是内部或外部命令」。
+//
+// 只在「未配置 shell」时补默认值，不覆盖用户显式设置（cmd 等仍然可用，
+// 但那样只能跑内联节点）。非 Windows 宿主不动（默认 sh 跑 bash 脚本）。
+func (s *ExecutorService) EnsureLocalShell() error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	inst, err := s.ResolveTypeForNode("local")
+	if err != nil {
+		return err
+	}
+	if inst == nil {
+		return nil
+	}
+	if _, ok := inst.Config["shell"]; ok {
+		return nil
+	}
+	cfg := map[string]interface{}{}
+	for k, v := range inst.Config {
+		cfg[k] = v
+	}
+	cfg["shell"] = "pwsh"
+	cfgJSON, err := json.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("invalid executor config: %w", err)
+	}
+	if _, err := s.db.Exec(`UPDATE executors SET config = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		string(cfgJSON), inst.ID); err != nil {
+		return fmt.Errorf("failed to set local executor shell: %w", err)
+	}
+	inst.Config = cfg
+	s.auditRecord("update_executor", fmt.Sprintf("%d", inst.ID), "shell=pwsh (windows default)")
+	s.publish("executor.updated", inst)
+	return nil
 }
 
 // auditRecord 静默记录审计日志

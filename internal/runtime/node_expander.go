@@ -4,7 +4,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
-	"path"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -27,6 +27,14 @@ func ExpandNodeToConfig(node *model.Node, paramBindings ...map[string]string) (*
 // 覆盖值来自执行器实例解析（executor.ref / 默认执行器），影响资产引导路径的选择
 // （local → cp 物化；docker/k8s → 镜像节点直接运行镜像内代码）。空字符串表示按节点包自身声明推断。
 func expandNodeWithExecutorType(node *model.Node, executorTypeOverride string, paramBindings ...map[string]string) (*core.NodeConfig, error) {
+	return expandNodeWithDialect(node, executorTypeOverride, dialectBash, paramBindings...)
+}
+
+// expandNodeWithDialect 同 expandNodeWithExecutorType，但显式指定物化脚本方言。
+//
+// 方言由调用方决定（ExpandWorkflowConfig 拿得到解析后的执行器配置，能判断
+// local + Windows 是否该用 PowerShell）；这里默认 bash，保持既有调用方行为。
+func expandNodeWithDialect(node *model.Node, executorTypeOverride string, dialect scriptDialect, paramBindings ...map[string]string) (*core.NodeConfig, error) {
 	pkg := node.PackageConfig
 	if pkg == nil {
 		pkg = &model.NodePackage{
@@ -61,6 +69,7 @@ func expandNodeWithExecutorType(node *model.Node, executorTypeOverride string, p
 	executorName := node.Name + "-executor"
 
 	var runScript strings.Builder
+	m := newMaterializer(dialect, &runScript, nodeWorkRoot(node))
 
 	// 环境变量不再拼接 export 行进脚本：模板原样写入物化节点的 env，
 	// 由 dag 在节点作用域（params 绑定优先）渲染后，经执行器以真实进程
@@ -87,42 +96,25 @@ func expandNodeWithExecutorType(node *model.Node, executorTypeOverride string, p
 	case cpBacked:
 		// 独立工作目录：每次执行创建临时目录，跑完自动清理，
 		// 不再往执行器（server 进程）的 cwd 里散落文件
-		runScript.WriteString("FLOWX_WORK_DIR=$(mktemp -d \"${TMPDIR:-/tmp}/flowx-node-XXXXXX\") || exit 1\n")
-		runScript.WriteString("trap 'rm -rf \"$FLOWX_WORK_DIR\"' EXIT\n")
-		runScript.WriteString("cd \"$FLOWX_WORK_DIR\" || exit 1\n")
-		fmt.Fprintf(&runScript, "FLOWX_ASSETS_DIR=%s\n", shellQuote(node.AssetDir))
-		writeAssetFetch := func(rel string) {
-			if dir := path.Dir(rel); dir != "." {
-				fmt.Fprintf(&runScript, "mkdir -p %s\n", shellQuote(dir))
-			}
-			fmt.Fprintf(&runScript, "cp \"$FLOWX_ASSETS_DIR/%s\" %s\n", rel, shellQuote(rel))
-		}
-		writeAssetFiles(&runScript, node, pkg, writeAssetFetch)
+		m.workspace()
+		m.assetsDir(node.AssetDir)
+		writeAssetFiles(m, node, pkg)
 	case imageBundled:
 		// 镜像节点：代码已在镜像内固定目录，直接以该目录为 cwd 运行
-		fmt.Fprintf(&runScript, "cd %s || exit 1\n", shellQuote(BundledNodeDir(node.Name)))
+		m.bundledDir(BundledNodeDir(node.Name))
 	default:
 		// 无资产库内容：仅 heredoc 写入入口代码（纯内联节点）。
 		// 带 runtime 资产的 docker/k8s 非镜像节点已在上方报错。
-		runScript.WriteString("FLOWX_WORK_DIR=$(mktemp -d \"${TMPDIR:-/tmp}/flowx-node-XXXXXX\") || exit 1\n")
-		runScript.WriteString("trap 'rm -rf \"$FLOWX_WORK_DIR\"' EXIT\n")
-		runScript.WriteString("cd \"$FLOWX_WORK_DIR\" || exit 1\n")
-		writeFileHeredoc(&runScript, pkg.Entry, node.Code)
+		m.workspace()
+		m.writeEntry(pkg.Entry, node.Code)
 	}
 
-	// 执行命令
-	cmd := pkg.Run
-	if cmd == "" {
-		cmd = defaultRunCommand(node.Language, node.Entry)
-	}
-	if cmd == "" {
+	// 执行命令（run 模板原样保留 {{ Param.x }} 引用，dag 运行时统一渲染）
+	if pkg.Run == "" && defaultRunCommand(node.Language, node.Entry) == "" {
 		return nil, fmt.Errorf("cannot determine run command for node %s", node.Name)
 	}
-	// run 命令模板原样保留 {{ Param.x }} 引用，dag 运行时统一渲染
-	runScript.WriteString(cmd)
-	if !strings.HasSuffix(cmd, "\n") {
-		runScript.WriteString("\n")
-	}
+	m.runCommand(node.Language, pkg.Entry, pkg.Run)
+	m.finish()
 
 	nodeConfig := map[string]interface{}{
 		// 物化节点记录完整引用 name@version：快照是执行实例的事实来源，
@@ -306,7 +298,10 @@ func expandWorkflowConfig(configYAML string, lookup func(name string) (*model.No
 			observer(nodeName, resolution)
 		}
 
-		expanded, err := expandNodeWithExecutorType(node, execType, bindings)
+		// 物化脚本方言：脚本必须匹配真正解释它的 shell ——
+		// local 且执行器用 pwsh/powershell → PowerShell；docker/k8s 容器内恒为 bash。
+		dialect := pickScriptDialect(execType, executorShell(executors, execName))
+		expanded, err := expandNodeWithDialect(node, execType, dialect, bindings)
 		if err != nil {
 			return "", fmt.Errorf("failed to expand node %s: %w", ref, err)
 		}
@@ -657,6 +652,39 @@ func ensureExecutorTypeAllowed(nodeName string, pkg *model.NodePackage, execType
 	return fmt.Errorf("node %s does not support executor type %q (supportedTypes: %v)", nodeName, execType, pkg.Executor.SupportedTypes)
 }
 
+// executorShell 取解析出的执行器条目配置里的 shell。
+// 条目来自注册实例（addRegisteredExecutor 写入 inst.Config）或 workflow 内联
+// Executors（addAnonymousExecutor 写入 pkg.Executor.Config），两者都带 config.shell。
+// 缺失返回空串（由调用方按「未配置」处理）。
+func executorShell(executors map[string]core.ExecutorConfig, name string) string {
+	ec, ok := executors[name]
+	if !ok || ec.Config == nil {
+	return ""
+	}
+	s, _ := ec.Config["shell"].(string)
+	return s
+}
+
+// nodeWorkRoot 推导节点工作目录的根：Studio 数据目录下的 node-work/。
+//
+// 资产目录形如 <data.dir>/assets/nodes/<name>@<version>，往上三级即数据目录。
+// 为什么不用系统临时目录：宿主机可能对临时目录有额外限制（沙箱/ACL），
+// 执行器子进程建不了目录；数据目录是执行器进程自己能写的地方。
+// 资产目录缺失（legacy 节点）时返回空串 → 方言退回 %TEMP%。
+func nodeWorkRoot(node *model.Node) string {
+	if node == nil || node.AssetDir == "" {
+		return ""
+	}
+	dir := node.AssetDir
+	for i := 0; i < 3; i++ {
+		dir = filepath.Dir(dir)
+		if dir == "" || dir == "." || dir == string(filepath.Separator) {
+			return ""
+		}
+	}
+	return filepath.Join(dir, "node-work")
+}
+
 // addRegisteredExecutor 把注册实例写入 Executors；容器执行器在镜像不一致时复制配置
 // 并合成节点专属条目，避免修改共享实例。
 func addRegisteredExecutor(node *model.Node, image string, inst *model.Executor, executors map[string]core.ExecutorConfig) string {
@@ -813,18 +841,19 @@ func hasRuntimeAssets(node *model.Node, pkg *model.NodePackage) bool {
 }
 
 // writeAssetFiles 物化入口 + runtime 资产（ui 资产不进执行链路）。
-// 入口不在资产库时（迁移的 legacy 节点）回退 heredoc。
-func writeAssetFiles(sb *strings.Builder, node *model.Node, pkg *model.NodePackage, fetch func(rel string)) {
+// 入口不在资产库时（迁移的 legacy 节点）回退内联写代码（方言相关：
+// bash 是 heredoc，PowerShell 是 here-string）。
+func writeAssetFiles(m materializer, node *model.Node, pkg *model.NodePackage) {
 	if _, ok := node.FileAssets[pkg.Entry]; ok {
-		fetch(pkg.Entry)
+		m.copyAsset(pkg.Entry)
 	} else {
-		writeFileHeredoc(sb, pkg.Entry, node.Code)
+		m.writeEntry(pkg.Entry, node.Code)
 	}
 	for _, rel := range sortedFileAssets(node.FileAssets) {
 		if rel == pkg.Entry || node.FileAssets[rel].Kind == "ui" {
 			continue
 		}
-		fetch(rel)
+		m.copyAsset(rel)
 	}
 }
 

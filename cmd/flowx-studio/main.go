@@ -163,6 +163,12 @@ func newAppServices(cfg *config.Config) (*appServices, func(), error) {
 	workflowSvc.SetAudit(auditSvc)
 	executorSvc := service.NewExecutorService(database, bus)
 	executorSvc.SetAudit(auditSvc)
+	// Windows 上给 local 执行器补默认 shell=pwsh：节点包物化出的脚本方言必须
+	// 匹配真正解释它的 shell（cmd /C 认不了 bash 的 $(...)）。只补未配置的，
+	// 不覆盖用户显式设置。
+	if err := executorSvc.EnsureLocalShell(); err != nil {
+		fmt.Fprintf(os.Stderr, "warn: failed to set windows default shell for local executor: %v\n", err)
+	}
 	workflowSvc.SetExecutors(executorSvc)
 	backupSvc := service.NewBackupService(database, cfg.Data.Dir, cfg.Data.DBPath)
 
