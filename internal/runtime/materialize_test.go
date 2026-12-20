@@ -73,6 +73,7 @@ func TestExpandNode_PowerShellDialectAssetBootstrap(t *testing.T) {
 		"& $flowxPython 'main.py'",
 		"$flowxExit = $LASTEXITCODE",
 		"} finally {",
+		"Set-Location -LiteralPath $flowxWorkRoot -ErrorAction SilentlyContinue",
 		"Remove-Item -LiteralPath $flowxWorkDir -Recurse -Force -ErrorAction SilentlyContinue",
 		"exit $flowxExit",
 	}

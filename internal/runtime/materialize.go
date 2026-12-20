@@ -254,6 +254,9 @@ func (m *powerShellMaterializer) finish() {
 	m.sb.WriteString("Write-Output ('[flowx] node materialization failed: ' + $_.Exception.Message + ' (line ' + $_.InvocationInfo.ScriptLineNumber + ': ' + $_.InvocationInfo.Line.Trim() + ')')\n")
 	m.sb.WriteString("$flowxExit = 1\n")
 	m.sb.WriteString("} finally {\n")
+	// 先离开工作目录再删：进程的当前目录就在里面时，Windows 不允许删除该目录
+	// （「进程无法访问该文件，因为正被另一进程使用」）——不先离开就会留下垃圾目录。
+	m.sb.WriteString("Set-Location -LiteralPath $flowxWorkRoot -ErrorAction SilentlyContinue\n")
 	m.sb.WriteString("if ($flowxWorkDir -and (Test-Path -LiteralPath $flowxWorkDir)) {\n")
 	m.sb.WriteString("Remove-Item -LiteralPath $flowxWorkDir -Recurse -Force -ErrorAction SilentlyContinue\n")
 	m.sb.WriteString("}\n")
